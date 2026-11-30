@@ -10,7 +10,11 @@ enum DDReleaseNotes {
     static let seenKey = "douduo_whatsnew_seen_v1"
 
     static func sources(_ tag: String) -> [URL] {
-        ["https://gitee.com/\(DDUpdateChecker.giteeRepo)/raw/main/docs/releases/\(tag).md",
+        // 测试版的说明随发版传到 R2，不进仓库
+        if DDUpdateChecker.isBeta {
+            return [URL(string: "https://dl.oneduo.app/douduo-beta/notes/\(tag).md")].compactMap { $0 }
+        }
+        return ["https://gitee.com/\(DDUpdateChecker.giteeRepo)/raw/main/docs/releases/\(tag).md",
          "https://raw.githubusercontent.com/\(DDUpdateChecker.repo)/main/docs/releases/\(tag).md"].compactMap(URL.init(string:))
     }
 

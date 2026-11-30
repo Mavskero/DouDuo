@@ -18,14 +18,28 @@ enum DDUpdateChecker {
     static let giteeRepo = "remon8/douduo"
     /// 用户点过「关闭 / 去更新」的版本，记下来就不再提示这个版本
     static let dismissedKey = "douduo_dismissed_update_v1"
+    /// 更新通道：Info.plist 的 DDUpdateChannel（编译设置 DD_UPDATE_CHANNEL），stable / beta。
+    /// 测试版是独立的 App（包名、显示名、图标不同），只按这个键选软件源，代码与正式版完全相同。
+    static var channel: String {
+        (Bundle.main.infoDictionary?["DDUpdateChannel"] as? String) ?? "stable"
+    }
+    static var isBeta: Bool { channel == "beta" }
     /// 自家分发：软件源（R2）与更新页
-    static let sourceURL = URL(string: "https://dl.oneduo.app/douduo/douduo.json")!
+    static var sourceURL: URL {
+        URL(string: isBeta ? "https://dl.oneduo.app/douduo-beta/douduo-beta.json"
+                           : "https://dl.oneduo.app/douduo/douduo.json")!
+    }
     static let updatePage = URL(string: "https://oneduo.app/")!
     /// 「关于」跳转的开源仓库（GitHub，公开）
     static var repoURL: URL { URL(string: "https://github.com/\(repo)")! }
 
+    /// 正式版：2.0.5；测试版：2.0.5-beta.3（构建号 137.3 的最后一段 = 这个版本的第几个测试版）
     static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
+        let info = Bundle.main.infoDictionary
+        let short = (info?["CFBundleShortVersionString"] as? String) ?? "0"
+        guard isBeta else { return short }
+        let build = (info?["CFBundleVersion"] as? String) ?? "0"
+        return "\(short)-beta.\(build.split(separator: ".").last.map(String.init) ?? build)"
     }
 
     static var dismissedVersion: String {
@@ -54,7 +68,8 @@ enum DDUpdateChecker {
            let update = parseSource(data) {
             return update
         }
-        // 2. 兜底：Gitee 发行版 releases/latest 跳转
+        // 2. 兜底：Gitee 发行版 releases/latest 跳转（测试版不在 Gitee 发，没有兜底）
+        if isBeta { return nil }
         for page in ["https://gitee.com/\(giteeRepo)/releases/latest"] {
             guard let url = URL(string: page) else { continue }
             var req = URLRequest(url: url, timeoutInterval: 12)

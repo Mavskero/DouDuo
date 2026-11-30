@@ -16,6 +16,8 @@ settings:
     OTHER_SWIFT_FLAGS: "$(inherited) -file-prefix-map $(HOME)=~ -debug-prefix-map $(HOME)=~"
     OTHER_CFLAGS: "$(inherited) -ffile-prefix-map=$(HOME)=~"
     DEVELOPMENT_TEAM: ""
+    # 更新通道：stable = 正式版；测试版发版脚本在命令行覆盖成 beta（同时换包名、显示名、图标）
+    DD_UPDATE_CHANNEL: stable
 targets:
   DouDuo:
     type: application
@@ -50,6 +52,7 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        DDUpdateChannel: "$(DD_UPDATE_CHANNEL)"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         # 后台播放：默认仍是切后台就停声；只有「更多」菜单里打开「后台播放」才会继续响（代码里按开关判断）
