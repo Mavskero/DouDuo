@@ -4,6 +4,8 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>NSCrossWebsiteTrackingUsageDescription</key>
+	<string>让后台的抖音网页保留登录用的设备密钥，避免过一段时间被抖音判定异常而掉登录</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>

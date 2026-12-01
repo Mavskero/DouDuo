@@ -350,7 +350,17 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         followSession = followSessionCache.generation
         ready = false
         markSignPending()
-        web.load(URLRequest(url: startURL))
+        if startURL.host == "www.douyin.com" {
+            // 登录保活：开页前补回被清掉的登录 cookie / 设备密钥（每次启动只真正跑一次，之后立即返回）
+            let gen = signGen
+            Task { @MainActor in
+                await DYSessionKeeper.shared.preflight()
+                guard gen == self.signGen else { return }
+                self.web.load(URLRequest(url: self.startURL))
+            }
+        } else {
+            web.load(URLRequest(url: startURL))
+        }
         liveContext?.reload()
     }
 
@@ -441,6 +451,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         if beat { try? await Task.sleep(nanoseconds: 500_000_000) }  // 给 SDK 一点时间把新凭证落盘
         guard gen == signGen, !signReady else { return }
         signReady = true
+        if beat, Self.primary === self { DYSessionKeeper.shared.didBeat() }
         #if DEBUG
         // 干跑抓包：签名页就绪后让网页「发」一条评论，但 DRYRUN 拦住不发出去，只记录安全 SDK 加的头
         if DYWriteCapture.dryRun, let aw = ProcessInfo.processInfo.environment["DOUDUO_CAPTURE_PUBLISH"], !aw.isEmpty {

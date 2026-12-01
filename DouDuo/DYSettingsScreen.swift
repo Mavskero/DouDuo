@@ -140,6 +140,8 @@ struct DYSettingsScreen: View {
                     }
                 } header: { Text("推荐") }
 
+                DYSessionKeeperSection(accent: accent)
+
                 Section {
                     DDSettingRow(icon: "bell.badge.fill", tint: .red, title: "应用内私信通知", subtitle: "App 内收到私信时顶部弹横幅") {
                         Toggle("应用内私信通知", isOn: $dmNotifications).labelsHidden().tint(accent)

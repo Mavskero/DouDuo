@@ -56,6 +56,8 @@ targets:
         UIBackgroundModes: [audio]
         # ProMotion：iPhone 默认把 App 限制在 60Hz，必须声明这一项才能跑 120Hz（弹幕滚动、翻页更顺）
         CADisableMinimumFrameDurationOnPhone: true
+        # 登录保活：声明后 iOS 设置里出现「允许跨网站跟踪」；打开后本 App 的网页不受 ITP 7 天清理，抖音设备密钥不会被清
+        NSCrossWebsiteTrackingUsageDescription: 让后台的抖音网页保留登录用的设备密钥，避免过一段时间被抖音判定异常而掉登录
   DouDuoUITests:
     type: bundle.ui-testing
     platform: iOS

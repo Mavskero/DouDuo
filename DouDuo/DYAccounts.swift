@@ -228,6 +228,8 @@ final class DYAccountStore: ObservableObject {
         defer { Task { @MainActor in try? await Task.sleep(for: .seconds(2)); DYSessionWatch.shared.suppressed -= 1 } }
         // 原生登录的会话不在网页存储里，单删网页 cookie 清不掉它：切换 / 退出后还会拿旧票据签名
         DYCookieJar.dropNativeSession(reason: "clear-session")
+        // App 自己退出 / 切换：保活备份作废，免得下次启动又把刚退出的登录放回来
+        DYSessionKeeper.shared.forget(reason: "app-clear")
         let store = WKWebsiteDataStore.default()
         for c in await store.httpCookieStore.allCookies() where isDouyin(c.domain) {
             await store.httpCookieStore.deleteCookie(c)
@@ -252,9 +254,14 @@ final class DYAccountStore: ObservableObject {
             await DYMessageCache.shared.prepare()
             DYLiveModel.log("DDACCOUNT session changed → message scope rechecked")
         }
+        // 新登录 / 切换后的那份登录：等 cookie 落稳后存一份保活备份
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            await DYSessionKeeper.shared.capture(reason: "session-change", force: true)
+        }
     }
 
-    private static func encode(_ cookies: [HTTPCookie]) -> Data? {
+    static func encode(_ cookies: [HTTPCookie]) -> Data? {
         let arr: [[String: Any]] = cookies.map { c in
             var p: [String: Any] = ["name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
                                     "secure": c.isSecure, "httpOnly": c.isHTTPOnly]
@@ -265,7 +272,7 @@ final class DYAccountStore: ObservableObject {
         return try? JSONSerialization.data(withJSONObject: arr)
     }
 
-    private static func decode(_ d: Data) -> [HTTPCookie]? {
+    static func decode(_ d: Data) -> [HTTPCookie]? {
         guard let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return nil }
         return arr.compactMap { p in
             var props: [HTTPCookiePropertyKey: Any] = [.name: p["name"] ?? "", .value: p["value"] ?? "",
@@ -284,7 +291,7 @@ final class DYAccountStore: ObservableObject {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
     }
 
-    private static func keychainSet(_ data: Data, account: String) {
+    static func keychainSet(_ data: Data, account: String) {
         let q = baseQuery(account)
         let attrs: [String: Any] = [kSecValueData as String: data,
                                     kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
@@ -293,7 +300,7 @@ final class DYAccountStore: ObservableObject {
         if st != errSecSuccess { DYLiveModel.log("DDACCOUNT keychain set status=\(st)") }
     }
 
-    private static func keychainGet(account: String, quiet: Bool = false) -> Data? {
+    static func keychainGet(account: String, quiet: Bool = false) -> Data? {
         var q = baseQuery(account)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -303,7 +310,7 @@ final class DYAccountStore: ObservableObject {
         return st == errSecSuccess ? out as? Data : nil
     }
 
-    private static func keychainDelete(account: String) {
+    static func keychainDelete(account: String) {
         SecItemDelete(baseQuery(account) as CFDictionary)
     }
 }
@@ -398,6 +405,16 @@ final class DYWebStorageWriter: NSObject, WKNavigationDelegate {
     private var loaded: CheckedContinuation<Bool, Never>?
 
     func write(_ entries: [String: String]) async -> Int? {
+        (await run(DYWebStorageScript.write, arguments: ["entries": entries]) as? NSNumber)?.intValue
+    }
+
+    /// 读当前 www.douyin.com 的安全 SDK 密钥（同样不联网、不跑抖音脚本）。读失败返回 nil
+    func read() async -> [String: String]? {
+        guard let raw = await run(DYWebStorageScript.read, arguments: [:]) as? [String: Any] else { return nil }
+        return DYAccountLoginExtras.filterWebStorage(raw)
+    }
+
+    private func run(_ script: String, arguments: [String: Any]) async -> Any? {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
@@ -414,10 +431,9 @@ final class DYWebStorageWriter: NSObject, WKNavigationDelegate {
         }
         guard ok else { DYLiveModel.log("DDACCOUNT web-storage page-timeout"); return nil }
         do {
-            let n = try await web.callAsyncJavaScript(DYWebStorageScript.write, arguments: ["entries": entries], contentWorld: .page)
-            return (n as? NSNumber)?.intValue
+            return try await web.callAsyncJavaScript(script, arguments: arguments, contentWorld: .page)
         } catch {
-            DYLiveModel.log("DDACCOUNT web-storage write-failed \(String(describing: (error as? WKError)?.code))")
+            DYLiveModel.log("DDACCOUNT web-storage js-failed \(String(describing: (error as? WKError)?.code))")
             return nil
         }
     }
