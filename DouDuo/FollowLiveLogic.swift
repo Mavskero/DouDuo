@@ -560,6 +560,16 @@ struct DYLiveEnterStreams: Equatable {
     var viewers: String? = nil
     var totalViewers: String? = nil
 
+    /// 进房接口明确回了「这间没在播」：status_code 0，房间 status 不是 2（4 = 已下播），或 room_status = 2。
+    /// 空包 / 报错 / 风控不算（返回 false），免得网络一抖就把能看的直播当成下播丢掉。
+    static func isEnded(_ data: Data) -> Bool {
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (o["status_code"] as? Int) == 0,
+              let outer = o["data"] as? [String: Any] else { return false }
+        if let st = ((outer["data"] as? [[String: Any]])?.first?["status"] as? NSNumber)?.intValue { return st != 2 }
+        return (outer["room_status"] as? NSNumber)?.intValue == 2
+    }
+
     static func parse(_ data: Data) -> DYLiveEnterStreams? {
         guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (o["status_code"] as? Int) == 0,

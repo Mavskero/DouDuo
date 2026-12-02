@@ -1752,6 +1752,7 @@ final class DYFeedModel: ObservableObject {
                 pages += 1
                 let seen = Set(items.map(\.id)).union(pool.map(\.id))
                 let fresh = unseen(allowedRecommendations(r.items)).filter { a in !seen.contains(a.id) && (a.play != nil || !a.images.isEmpty || a.live != nil) }
+                DYFeedFreshness.shared.noteFetched(fresh)
                 // 账号里已点赞/已收藏的，进页面就是选中态
                 for a in fresh {
                     if a.userDigged == 1 { liked.insert(a.id) }
@@ -2812,7 +2813,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                     if let live = item.live {
                         DYFeedLivePage(item: item, live: live,
                                        isCurrent: isCurrentItem && web == nil && tab == .recommend && !overlayOpen && !showSettings,
-                                       insets: insets, onEnter: { enterFeedLive($0) })
+                                       insets: insets, onEnter: { enterFeedLive($0) },
+                                       onDead: { skipDeadItem(item.id) })
                     } else {
                         page(for: item, isCurrentItem: isCurrentItem)
                     }
@@ -4035,7 +4037,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                     if let live = item.live {
                         DYFeedLivePage(item: item, live: live,
                                        isCurrent: audible && isCurrentItem && web == nil && !overlayOpen && !showSettings,
-                                       insets: insets, onEnter: { enterFeedLive($0) })
+                                       insets: insets, onEnter: { enterFeedLive($0) },
+                                       onDead: { skipDeadItem(item.id) })
                     } else {
                         page(for: item, isCurrentItem: isCurrentItem, audible: audible, interactive: interactive)
                     }

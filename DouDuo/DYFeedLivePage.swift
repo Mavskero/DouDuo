@@ -29,6 +29,10 @@ struct DYFeedLivePage: View {
     let isCurrent: Bool
     let insets: EdgeInsets
     let onEnter: (DYLiveRoom) -> Void
+    /// 刷到时发现已下播：交给推荐流跳到下一条（见 DYFeedFreshness）
+    var onDead: (() -> Void)? = nil
+    /// 已确认下播：盖一层「直播已结束」，不再拉流
+    @State private var ended = false
     @StateObject private var holder = DYFeedLivePlayerHolder()
     private var player: VLCPlayerController { holder.player }
     @State private var playingSource: DYLiveStream?
@@ -100,6 +104,17 @@ struct DYFeedLivePage: View {
                 .id(warm?.roomID ?? "cold")
             }
             if isCurrent, room.isAudioOnly { DYLiveAudioOnlyCover(room: room) }
+            if ended {
+                VStack(spacing: 8) {
+                    Image(systemName: "video.slash").font(.title)
+                    Text("直播已结束").font(.headline)
+                }
+                .foregroundStyle(fg)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.6))
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("douyin.feed.live.ended")
+            }
             // 同抖音 App：「点击进入直播间」放在下方居中、紧挨左下信息上面，不挡画面中间
             VStack(spacing: 14) {
                 Spacer()
@@ -178,10 +193,18 @@ struct DYFeedLivePage: View {
 
         .onDisappear { stop() }
         .preference(key: DYFeedRailPreference.self, value: railEntry)
-        .task(id: isCurrent ? live.webRid : "") {
-            guard isCurrent, !live.webRid.isEmpty else { return }
-            if let c = DYLiveEnterClient.cachedStats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total; return }
-            if let c = await DYLiveEnterClient.stats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total }
+        .task(id: isCurrent ? item.id : "") {
+            guard isCurrent else { return }
+            if let c = DYLiveEnterClient.cachedStats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total }
+            // 刚拉回来 / 一分钟内查过的不用再查；放久了的（隔一段时间回来接着刷）先确认还在播
+            let fresh = DYFeedFreshness.shared
+            guard fresh.isDead(item.id) || fresh.isStale(item, ttl: 60) || DYLiveEnterClient.cachedStats(webRid: live.webRid) == nil else { return }
+            await probe()
+        }
+        // 拉流全失败：可能是刚下播，再确认一次
+        .onChange(of: failed) { _, f in
+            guard f, isCurrent, !ended else { return }
+            Task { await probe() }
         }
         .accessibilityIdentifier("douyin.feed.live")
     }
@@ -207,7 +230,7 @@ struct DYFeedLivePage: View {
         Button(action: enter) {
             HStack(spacing: 6) {
                 Image(systemName: "chart.bar.fill")
-                Text(failed ? "直播加载失败，点击进入直播间" : (live.viewers.isEmpty ? "点击进入直播间" : "点击进入直播间 · \(live.viewers)人在看"))
+                Text(ended ? "直播已结束" : failed ? "直播加载失败，点击进入直播间" : (live.viewers.isEmpty ? "点击进入直播间" : "点击进入直播间 · \(live.viewers)人在看"))
             }
             .font(.subheadline)
             .foregroundStyle(fg)
@@ -217,6 +240,21 @@ struct DYFeedLivePage: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("douyin.feed.live.enter")
+    }
+
+    /// 确认这间还在不在播。下播了：停流、盖「直播已结束」，第一次刷到时自动跳到下一条
+    private func probe() async {
+        let verdict = await DYFeedFreshness.shared.check(item)
+        guard isCurrent else { return }
+        if let c = DYLiveEnterClient.cachedStats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total }
+        guard case .dead = verdict else { return }
+        DYLiveModel.log("DDFEEDLIVE ended room=\(live.roomID.suffix(6)) age=\(Int(min(DYFeedFreshness.shared.age(item.id), 1e6)))s")
+        ended = true
+        stop()
+        guard DYFeedFreshness.shared.claimAutoSkip(item.id) else { return }
+        try? await Task.sleep(for: .milliseconds(600))
+        guard isCurrent else { return }
+        onDead?()
     }
 
     private func enter() {
@@ -239,6 +277,7 @@ struct DYFeedLivePage: View {
     }
 
     private func start() {
+        if ended || DYFeedFreshness.shared.isDead(item.id) { ended = true; return }
         if warm == nil, let h = DYFeedLiveWarm.shared.take(live.roomID) {
             warm = h
             playingSource = live.room.liveStreams.first
@@ -388,4 +427,149 @@ final class DYFeedLivePlayerHolder: ObservableObject {
         return p
     }
     func detach() { current = nil }
+}
+
+/// 推荐列表「接下来要播的」保鲜：拉回来的直播间过一会就可能下播，视频播放地址带签名，放久了会失效。
+/// 隔一段时间回来接着刷，列表里排着的还是旧的——以前刷到已下播的直播间会一直黑屏 / 「加载失败」，不会自己跳过。
+///
+/// 两道关：
+/// 1. 定期巡检（DYRecommendFeedHost.pruneStaleUpcoming，跟着 2 秒一次的补拉定时器走，自身 2 分钟节流）：
+///    当前条之后的若干条 + 候选池里的直播，「放了超过保鲜期」的才去查；明确失效的从列表里拿掉，
+///    还在播的直播顺手换成最新拉流地址。
+/// 2. 刷到时兜底：直播页一变成当前条就查一次（约 0.4 秒），已下播立刻提示并跳到下一条；
+///    视频页放久了也先探一下地址，明确失效（403 / 404 / 410）且还没播起来就跳过。
+///
+/// 只有接口明确说「下播了 / 地址失效」才剔除；网络失败、风控空包一律当「不知道」，不动列表。
+@MainActor
+final class DYFeedFreshness {
+    static let shared = DYFeedFreshness()
+
+    enum Verdict {
+        case alive(DYAweme.FeedLive?)
+        case dead
+        case unknown
+    }
+
+    /// 直播放超过 5 分钟就要重查；视频地址 1 小时
+    static let liveTTL: TimeInterval = 5 * 60
+    static let videoTTL: TimeInterval = 60 * 60
+    /// 拿不到 web_rid（没法查）的直播放超过 20 分钟就直接当下播
+    static let blindLiveTTL: TimeInterval = 20 * 60
+    /// 巡检最短间隔、每次往后看几条
+    static let sweepInterval: TimeInterval = 2 * 60
+    static let lookahead = 8
+
+    /// 最近一次确认可用的时刻（拉回来那一刻也算）
+    private var verifiedAt: [String: Date] = [:]
+    private(set) var dead: Set<String> = []
+    /// 刷到时已经自动跳过一次的：用户自己划回来就只提示，不再往下跳
+    private var autoSkipped: Set<String> = []
+    private var inflight: [String: Task<Verdict, Never>] = [:]
+    private var lastSweep = Date.distantPast
+    private(set) var sweeping = false
+
+    private static let videoSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.timeoutIntervalForRequest = 6
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: c)
+    }()
+
+    /// 新拉到的推荐：记下拉回来的时刻
+    func noteFetched(_ items: [DYAweme]) {
+        let now = Date()
+        for a in items { verifiedAt[a.id] = now }
+        if verifiedAt.count > 4000 {
+            let cutoff = now.addingTimeInterval(-86400)
+            verifiedAt = verifiedAt.filter { $0.value > cutoff }
+        }
+    }
+
+    func age(_ id: String, now: Date = Date()) -> TimeInterval {
+        verifiedAt[id].map { now.timeIntervalSince($0) } ?? .infinity
+    }
+
+    func isDead(_ id: String) -> Bool { dead.contains(id) }
+
+    /// 需不需要查：本地已缓存好的视频、图文不查（不依赖在线地址）
+    func isStale(_ a: DYAweme, ttl: TimeInterval? = nil, now: Date = Date()) -> Bool {
+        if dead.contains(a.id) { return false }
+        if a.live != nil { return age(a.id, now: now) > (ttl ?? Self.liveTTL) }
+        guard a.images.isEmpty, a.play != nil, DYVideoCache.localURL(a.id) == nil else { return false }
+        return age(a.id, now: now) > (ttl ?? Self.videoTTL)
+    }
+
+    /// 刷到已下播的直播：第一次自动跳，之后（用户划回来）不再跳
+    func claimAutoSkip(_ id: String) -> Bool { autoSkipped.insert(id).inserted }
+
+    func beginSweep(now: Date = Date()) -> Bool {
+        guard !sweeping, now.timeIntervalSince(lastSweep) >= Self.sweepInterval else { return false }
+        sweeping = true
+        lastSweep = now
+        return true
+    }
+
+    func endSweep() { sweeping = false }
+
+    /// 一批一起查（并发），结果按 id 返回
+    func check(_ items: [DYAweme]) async -> [String: Verdict] {
+        await withTaskGroup(of: (String, Verdict).self) { group in
+            for a in items { group.addTask { @MainActor in (a.id, await self.check(a)) } }
+            var out: [String: Verdict] = [:]
+            for await (id, v) in group { out[id] = v }
+            return out
+        }
+    }
+
+    /// 查一条；同一条正在查就等同一个结果
+    func check(_ a: DYAweme) async -> Verdict {
+        if dead.contains(a.id) { return .dead }
+        if let t = inflight[a.id] { return await t.value }
+        let age = age(a.id)
+        let t = Task<Verdict, Never> { @MainActor in
+            if let live = a.live {
+                guard !live.webRid.isEmpty else { return age > Self.blindLiveTTL ? .dead : .unknown }
+                switch await DYLiveEnterClient.probe(webRid: live.webRid) {
+                case .live(let s):
+                    var fresh = live
+                    if !s.hls.isEmpty || !s.flv.isEmpty { fresh.hls = s.hls; fresh.flv = s.flv; fresh.def = s.def ?? live.def }
+                    if let v = s.viewers { fresh.viewers = v }
+                    return .alive(fresh)
+                case .ended: return .dead
+                case .unknown: return .unknown
+                }
+            }
+            guard let s = a.play, let url = URL(string: s) else { return .unknown }
+            return await Self.probeVideo(url)
+        }
+        inflight[a.id] = t
+        let v = await t.value
+        inflight[a.id] = nil
+        switch v {
+        case .alive: verifiedAt[a.id] = Date()
+        case .dead: dead.insert(a.id)
+        case .unknown: break
+        }
+        let kind = a.live != nil ? "live" : "video"
+        let tag: String
+        switch v { case .alive: tag = "alive"; case .dead: tag = "dead"; case .unknown: tag = "unknown" }
+        DYLiveModel.log("DDFRESH check \(kind) id=\(a.id.suffix(8)) age=\(age.isFinite ? Int(age) : -1)s -> \(tag)")
+        return v
+    }
+
+    /// 视频地址探活：只要前两个字节，拿到响应头就断开。403 / 404 / 410 才算失效。
+    nonisolated private static func probeVideo(_ url: URL) async -> Verdict {
+        var r = URLRequest(url: url)
+        for (k, v) in DYMedia.headers { r.setValue(v, forHTTPHeaderField: k) }
+        r.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        guard let (bytes, resp) = try? await videoSession.bytes(for: r) else { return .unknown }
+        bytes.task.cancel()
+        switch (resp as? HTTPURLResponse)?.statusCode ?? -1 {
+        case 200, 206: return .alive(nil)
+        case 403, 404, 410: return .dead
+        default: return .unknown
+        }
+    }
 }

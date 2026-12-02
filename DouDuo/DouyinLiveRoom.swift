@@ -61,6 +61,42 @@ enum DYLiveEnterClient {
         return v
     }
 
+    /// 直播间现在还在不在播：.live 带最新拉流地址；.ended 是接口明确说已下播；网络 / 风控空包算 .unknown，不当成下播。
+    enum Probe { case live(DYLiveEnterStreams), ended, unknown }
+    static func probe(webRid: String) async -> Probe {
+        guard !webRid.isEmpty else { return .unknown }
+        for attempt in 0..<2 {
+            guard let (data, http) = await enter(webRid: webRid, freshTTWID: attempt > 0) else { return .unknown }
+            if let s = DYLiveEnterStreams.parse(data) {
+                statsCache[webRid] = (like: s.likeCount, viewers: s.viewers, total: s.totalViewers)
+                return .live(s)
+            }
+            if DYLiveEnterStreams.isEnded(data) { return .ended }
+            DYLiveModel.log("DDFRESH live-probe miss http=\(http) bytes=\(data.count) attempt=\(attempt)")
+            if !data.isEmpty { return .unknown }
+        }
+        return .unknown
+    }
+
+    private static func enter(webRid: String, freshTTWID: Bool) async -> (Data, Int)? {
+        guard let tt = await anonymousTTWID(fresh: freshTTWID) else { return nil }
+        var q = URLComponents(string: "https://live.douyin.com/webcast/room/web/enter/")!
+        q.queryItems = [("aid", "6383"), ("app_name", "douyin_web"), ("live_id", "1"), ("device_platform", "web"),
+                        ("language", "zh-CN"), ("enter_from", "web_live"), ("cookie_enabled", "true"),
+                        ("screen_width", "1440"), ("screen_height", "900"), ("browser_language", "zh-CN"),
+                        ("browser_platform", "MacIntel"), ("browser_name", "Safari"), ("browser_version", "26.0"),
+                        ("channel", "channel_pc_web"), ("enter_source", ""), ("web_rid", webRid)]
+            .map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard let url = q.url else { return nil }
+        var r = URLRequest(url: url)
+        r.setValue(DouyinWeb.userAgent, forHTTPHeaderField: "User-Agent")
+        r.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        r.setValue("https://live.douyin.com/\(webRid)", forHTTPHeaderField: "Referer")
+        r.setValue("ttwid=\(tt)", forHTTPHeaderField: "Cookie")
+        guard let (data, resp) = try? await session.data(for: r) else { return nil }
+        return (data, (resp as? HTTPURLResponse)?.statusCode ?? -1)
+    }
+
     static func streams(webRid: String) async -> DYLiveEnterStreams? {
         guard !webRid.isEmpty else { return nil }
         for attempt in 0..<2 {

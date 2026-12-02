@@ -355,7 +355,11 @@ extension DYRecommendFeedHost {
         preloader.update(feed.items, current: i, localOnly: feed.offlinePlayback)
         guard !feed.offlinePlayback else { DYFeedLiveWarm.shared.release(reason: "offline"); return }
         // 下一条是直播：先在后台连上（划到就有画面）
-        DYFeedLiveWarm.shared.update(current: feed.items[i], next: feed.items.indices.contains(i + 1) ? feed.items[i + 1] : nil)
+        // 已确认下播的不预热
+        let warmNext = feed.items.indices.contains(i + 1) ? feed.items[i + 1] : nil
+        DYFeedLiveWarm.shared.update(current: feed.items[i],
+                                     next: warmNext.flatMap { DYFeedFreshness.shared.isDead($0.id) ? nil : $0 })
+        checkLandedVideo()
         // 不再预解首帧：界面已不用首帧图顶替，省 CPU 和解码
         let curID = feed.items[i].id
         let ahead = Array(feed.items.dropFirst(i + 1))
@@ -391,6 +395,7 @@ extension DYRecommendFeedHost {
     /// 以前只有「换条」时才补拉，列表就一条时根本换不了条 → 永远划不动。
     /// 由签名就绪和定时器触发；有在拉的、离线模式、刷新中都不动。
     func refillIfStuck(reason: String) {
+        pruneStaleUpcoming()
         guard initialized, !refreshing, !feed.offlinePlayback, !feed.loading else { return }
         let i = currentIndex ?? -1
         guard feed.items.count - i - 1 < 2, Date().timeIntervalSince(lastFeedPull) > 2 else { return }
@@ -402,6 +407,87 @@ extension DYRecommendFeedHost {
             if currentID == nil { currentID = feed.items.first?.id; scrollID = currentID }
             focusCurrent()
             DYLiveModel.log("DDREFILL done n=\(feed.items.count)")
+        }
+    }
+
+    /// 定期巡检「接下来要播的」（见 DYFeedFreshness）：放久了的直播 / 视频去查一下，明确失效的拿掉。
+    /// 跟着 2 秒一次的补拉定时器走，DYFeedFreshness 自己 2 分钟节流；App 在后台时定时器不跑，回来第一下就会查。
+    func pruneStaleUpcoming() {
+        guard initialized, !refreshing, !feed.offlinePlayback, tab == .recommend, !feed.items.isEmpty else { return }
+        let fresh = DYFeedFreshness.shared
+        let start = (currentIndex ?? -1) + 1
+        let upcoming = Array(feed.items.dropFirst(start).prefix(DYFeedFreshness.lookahead))
+        let targets = (upcoming + feed.pool.filter { $0.live != nil }).filter { fresh.isStale($0) }
+        guard !targets.isEmpty, fresh.beginSweep() else { return }
+        DYLiveModel.log("DDFRESH sweep targets=\(targets.count) live=\(targets.filter { $0.live != nil }.count) at=\(start - 1)/\(feed.items.count)")
+        Task {
+            let verdicts = await fresh.check(targets)
+            // 正在滑：等手松开再动列表，别跟分页动画抢
+            for _ in 0..<30 where userScrolling { try? await Task.sleep(for: .milliseconds(100)) }
+            fresh.endSweep()
+            applyFreshness(verdicts)
+        }
+    }
+
+    /// 把巡检结果落到列表上：只动当前条之后的和候选池，当前条 / 已经划过的不动（删前面的会让滚动位置跳）
+    private func applyFreshness(_ verdicts: [String: DYFeedFreshness.Verdict]) {
+        guard !feed.offlinePlayback, !refreshing else { return }
+        var dead = Set<String>()
+        var updated: [String: DYAweme.FeedLive] = [:]
+        for (id, v) in verdicts {
+            switch v {
+            case .dead: dead.insert(id)
+            case .alive(let live?): updated[id] = live
+            default: break
+            }
+        }
+        let curIndex = currentIndex ?? -1
+        if let id = currentID { dead.remove(id); updated[id] = nil }
+        var removed = 0
+        var refreshedLive = 0
+        var kept: [DYAweme] = []
+        kept.reserveCapacity(feed.items.count)
+        for (i, var a) in feed.items.enumerated() {
+            if i > curIndex, dead.contains(a.id) { removed += 1; continue }
+            if i > curIndex, let l = updated[a.id], a.live != l { a.live = l; refreshedLive += 1 }
+            kept.append(a)
+        }
+        let poolBefore = feed.pool.count
+        let pool = feed.pool.compactMap { a -> DYAweme? in
+            if dead.contains(a.id) { return nil }
+            guard let l = updated[a.id], a.live != l else { return a }
+            var b = a; b.live = l; refreshedLive += 1; return b
+        }
+        let poolRemoved = poolBefore - pool.count
+        guard removed + poolRemoved + refreshedLive > 0 else { return }
+        if removed + refreshedLive > 0 { feed.items = kept }
+        feed.pool = pool
+        DYLiveModel.log("DDFRESH prune items=-\(removed) pool=-\(poolRemoved) liveRefreshed=\(refreshedLive) n=\(feed.items.count)")
+        // 下一条变了：重新安排预加载 / 直播预热，不够了接着补拉
+        focusCurrent()
+        saveSession()
+    }
+
+    /// 刷到的条目已失效（直播已下播 / 视频地址失效）：跳到下一条。
+    /// 只在它还是当前条时跳；跳过的那条留在原位（删掉已经划过的会让滚动位置跳），划回来只提示不再跳。
+    func skipDeadItem(_ id: String) {
+        guard currentID == id, !feed.offlinePlayback else { return }
+        DYLiveModel.log("DDFRESH skip id=\(id.suffix(8))")
+        playNext(after: id)
+    }
+
+    /// 刷到一条放久了的视频：先探一下地址（播放器同时照常起播），明确失效且还没播起来就跳过
+    private func checkLandedVideo() {
+        guard let item = current, item.live == nil, !feed.offlinePlayback,
+              DYFeedFreshness.shared.isStale(item) else { return }
+        let id = item.id
+        Task {
+            guard case .dead = await DYFeedFreshness.shared.check(item), currentID == id else { return }
+            // 播放器已经走起来了（比如分段缓存里有数据）就别打断
+            if DDNowPlaying.id == id, DDNowPlaying.time > 0.5 { return }
+            guard DYFeedFreshness.shared.claimAutoSkip(id) else { return }
+            showToast("视频已失效，已跳过")
+            skipDeadItem(id)
         }
     }
 
