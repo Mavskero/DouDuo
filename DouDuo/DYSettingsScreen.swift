@@ -27,6 +27,9 @@ struct DYSettingsScreen: View {
     @AppStorage("douyin_portrait_mix_v1") private var portraitMix = false
     @AppStorage(DYVideoQuality.wifiKey) private var wifiQuality = DYVideoQuality.auto.rawValue
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
+    @AppStorage(DYEdgeBackWidth.key(.outer, .left)) private var outerLeftWidth = DYEdgeBackWidth.defaultWidth(.outer, .left)
+    @AppStorage(DYEdgeBackWidth.key(.inner, .left)) private var innerLeftWidth = DYEdgeBackWidth.defaultWidth(.inner, .left)
+    @AppStorage(DYEdgeBackWidth.triggerKey) private var edgeBackTrigger = DYEdgeBackWidth.defaultTrigger
     @State private var cacheBytes: Int64?
     @State private var feedback = FCFeedbackStore.shared
 
@@ -139,6 +142,37 @@ struct DYSettingsScreen: View {
                             .accessibilityIdentifier("settings.feed.product")
                     }
                 } header: { Text("推荐") }
+
+                Section {
+                    EdgeWidthSlider(screen: .outer, side: .left, value: $outerLeftWidth, range: DYEdgeBackWidth.widths)
+                        .accessibilityIdentifier("settings.edgeBack.outer.left")
+                    EdgeWidthSlider(screen: .inner, side: .left, value: $innerLeftWidth, range: DYEdgeBackWidth.widths)
+                        .accessibilityIdentifier("settings.edgeBack.inner.left")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("触发距离")
+                            Spacer(minLength: 8)
+                            Text("\(Int(edgeBackTrigger.rounded())) pt").foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Slider(value: $edgeBackTrigger, in: DYEdgeBackWidth.triggers, step: 1)
+                            .tint(accent)
+                            .accessibilityLabel("侧滑返回触发距离")
+                            .accessibilityValue("\(Int(edgeBackTrigger.rounded())) 点")
+                    }
+                    .accessibilityIdentifier("settings.edgeBack.trigger")
+                    Button("恢复默认宽度和距离") {
+                        outerLeftWidth = DYEdgeBackWidth.defaultWidth(.outer, .left)
+                        innerLeftWidth = DYEdgeBackWidth.defaultWidth(.inner, .left)
+                        edgeBackTrigger = DYEdgeBackWidth.defaultTrigger
+                        EdgeWidthPreview.flash(side: .left, width: DYEdgeBackWidth.width(DYEdgeBackWidth.currentScreen, .left),
+                                               text: EdgeWidthPreview.label(screen: DYEdgeBackWidth.currentScreen, side: .left,
+                                                                            width: DYEdgeBackWidth.width(DYEdgeBackWidth.currentScreen, .left)))
+                    }
+                    .tint(accent)
+                    .accessibilityIdentifier("settings.edgeBack.reset")
+                } header: { Text("侧滑返回") } footer: {
+                    Text("从屏幕左边缘向右滑返回上一层。内屏指 iPhone Duo 展开后的大屏（iPad 也用这一组）；内屏左侧默认宽 40%，留出保护壳边框。拖动滑杆时屏幕边缘会显示一层半透明区域，就是当前的感应宽度。触发距离是手指向右滑多远松手才返回。")
+                }
 
                 DYSessionKeeperSection(accent: accent)
 

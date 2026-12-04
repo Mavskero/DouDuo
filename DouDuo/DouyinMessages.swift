@@ -3453,7 +3453,9 @@ struct DYEdgeSwipeBack: ViewModifier {
         content.simultaneousGesture(
             DragGesture(minimumDistance: 16).notingSwipeTapGuard()
                 .onEnded { v in
-                    if v.startLocation.x < 30, v.translation.width > 70,
+                    // 这里原来是 30pt，比感应带默认的 22pt 宽 8pt；跟随侧滑宽度设置，差值不变。
+                    if v.startLocation.x < DYEdgeBackWidth.width(DYEdgeBackWidth.currentScreen, .left) + 8,
+                       v.translation.width > DYEdgeBackWidth.trigger,
                        abs(v.translation.height) < abs(v.translation.width) {
                         action()
                     }
