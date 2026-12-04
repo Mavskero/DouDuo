@@ -3451,7 +3451,7 @@ struct DYEdgeSwipeBack: ViewModifier {
     let action: () -> Void
     func body(content: Content) -> some View {
         content.simultaneousGesture(
-            DragGesture(minimumDistance: 16)
+            DragGesture(minimumDistance: 16).notingSwipeTapGuard()
                 .onEnded { v in
                     if v.startLocation.x < 30, v.translation.width > 70,
                        abs(v.translation.height) < abs(v.translation.width) {

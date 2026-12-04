@@ -2361,7 +2361,7 @@ struct DYLiveFeed: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard)
         .background(DYLivePagingKeyboardLock(locked: keyboardLocksPaging))
-        .simultaneousGesture(DragGesture(minimumDistance: 12)
+        .simultaneousGesture(DragGesture(minimumDistance: 12).notingSwipeTapGuard()
             .onChanged { value in
                 let horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
                 if horizontal, !model.entered, !model.clean, onChannelDrag != nil {

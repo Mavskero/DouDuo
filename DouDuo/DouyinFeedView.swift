@@ -2934,7 +2934,7 @@ struct DDPressHold: ViewModifier {
 
     func body(content: Content) -> some View {
         content.gesture(
-            DragGesture(minimumDistance: 0)
+            DragGesture(minimumDistance: 0).notingSwipeTapGuard()
                 .onChanged { _ in
                     guard startedAt == nil else { return }
                     startedAt = Date()

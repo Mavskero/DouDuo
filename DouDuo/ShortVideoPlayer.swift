@@ -361,7 +361,7 @@ struct DYHoldBoost: ViewModifier {
         content
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: DYBoostTiming.holdSeconds)
-                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .sequenced(before: DragGesture(minimumDistance: 0).notingSwipeTapGuard())
                     .updating($holding) { value, state, _ in
                         if case .second(true, _) = value { state = true }
                     })
@@ -1238,7 +1238,7 @@ struct PlayerPage: View {
             // 拖动区：进度条往上多 20pt 好按，不往下占空白
             .padding(.top, 20 * ui)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
+            .gesture(DragGesture(minimumDistance: 0).notingSwipeTapGuard()
                     .onChanged { v in
                         guard duration > 0 else { return }
                         if !seeking { holdAnchor = current; seeking = true }

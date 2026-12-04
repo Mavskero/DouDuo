@@ -60,7 +60,7 @@ struct DYFeedPager<Page: View>: View {
         }
         .background(Color.black.ignoresSafeArea())
         .ignoresSafeArea()
-        .simultaneousGesture(DragGesture(minimumDistance: 8)
+        .simultaneousGesture(DragGesture(minimumDistance: 8).notingSwipeTapGuard()
             .onChanged { value in
                 guard abs(value.translation.height) > abs(value.translation.width) else { return }
                 scrollEndTask?.cancel()

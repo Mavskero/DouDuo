@@ -427,7 +427,7 @@ struct DYPanelDismissGesture: ViewModifier {
     @State private var startedAtTop = false
 
     func body(content: Content) -> some View {
-        content.simultaneousGesture(DragGesture(minimumDistance: 10, coordinateSpace: .global)
+        content.simultaneousGesture(DragGesture(minimumDistance: 10, coordinateSpace: .global).notingSwipeTapGuard()
             .onChanged { value in
                 guard onClose != nil else { return }
                 if direction == nil {

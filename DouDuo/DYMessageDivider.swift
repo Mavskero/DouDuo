@@ -12,7 +12,7 @@ struct DYMessageDivider: View {
         .frame(width: 44)
         .contentShape(.rect)
         .gesture(
-            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            DragGesture(minimumDistance: 2, coordinateSpace: .global).notingSwipeTapGuard()
                 .onChanged { value in
                     if dragStart == nil { dragStart = DYMessageSidebarLayout.listWidth(fraction: fraction, in: width) }
                     let sign: Double = layoutDirection == .rightToLeft ? -1 : 1
