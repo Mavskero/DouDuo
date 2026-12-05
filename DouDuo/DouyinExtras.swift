@@ -1452,7 +1452,8 @@ struct DYListPlayer: View {
             }
         }
         // 左缘右滑返回上一层（博主主页 / 我的 / 搜索结果 / 消息里点开的视频）
-        .dyEdgeBack(enabled: searchSession == nil) { dismiss() }
+        // 评论开着时先关评论（返回顺序：面板先于返回上一页），再滑一次才返回
+        .dyEdgeBack(enabled: searchSession == nil) { if showComments { showComments = false } else { dismiss() } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(offlineLibrary ? "offline.library.content" : "douyin.list.player")
         .accessibilityValue(playback.currentID ?? "")

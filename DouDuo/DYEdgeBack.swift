@@ -54,6 +54,89 @@ extension View {
     func dyEdgeBack(enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
         modifier(DYEdgeBackStrip(enabled: enabled, action: action))
     }
+
+    /// 面板（评论、分享、更多）打开时：从屏幕**左缘右滑或右缘左滑**都关闭它（返回顺序第 2 / 4 步）。
+    /// `guardsLeftEdge`：面板旁边露出的是能横滑的视频分页（内屏右侧评论栏）时，在左缘挂一条独占感应带，
+    /// 免得这一滑同时把视频翻页。
+    func dyEdgeSwipeClose(enabled: Bool = true, guardsLeftEdge: Bool = false,
+                          _ onClose: @escaping () -> Void) -> some View {
+        modifier(DYEdgeSwipeClose(enabled: enabled, guardsLeftEdge: guardsLeftEdge, onClose: onClose))
+    }
+}
+
+/// 侧滑关闭面板。手指按下的位置在窗口左右边缘的感应带里、往里滑过触发距离（或一甩），就关。
+///
+/// 用 `simultaneousGesture` 而不是盖一条透明带：面板里的评论头像、回复按钮正好贴着左右边，
+/// 盖带子会吃掉这些点击；同时识别则点击、竖向滚动照常，只多认一个从边缘开始的横滑。
+/// 感应带宽度沿用「侧滑返回」的设置（左侧按内外屏；右侧没有单独设置项，用同一基数），再放宽 8pt
+/// （同私信页 DYEdgeSwipeBack），因为这里不占点击，宽一点只会更好滑。
+struct DYEdgeSwipeClose: ViewModifier {
+    var enabled = true
+    var guardsLeftEdge = false
+    let onClose: () -> Void
+    @AppStorage(DYEdgeBackWidth.key(.outer, .left)) private var outerLeft = DYEdgeBackWidth.defaultWidth(.outer, .left)
+    @AppStorage(DYEdgeBackWidth.key(.inner, .left)) private var innerLeft = DYEdgeBackWidth.defaultWidth(.inner, .left)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    static let slack: CGFloat = 8
+
+    func body(content: Content) -> some View {
+        content
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10, coordinateSpace: .global).notingSwipeTapGuard()
+                    .onEnded { v in
+                        guard enabled, Self.closes(v) else { return }
+                        DYLiveModel.log("DDEDGECLOSE side=\(Self.edge(of: v.startLocation) ?? "-")")
+                        onClose()
+                    },
+                including: enabled ? .all : .none)
+            .overlay(alignment: .leading) {
+                if enabled, guardsLeftEdge {
+                    Color.clear
+                        .frame(width: leftStripWidth)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 8, coordinateSpace: .global).notingSwipeTapGuard()
+                                .onEnded { v in
+                                    if DYEdgeBackStrip.shouldGoBack(translation: v.translation, predicted: v.predictedEndTranslation) {
+                                        onClose()
+                                    }
+                                }
+                        )
+                        .accessibilityHidden(true)
+                        .accessibilityIdentifier("douyin.edge.closePanel")
+                }
+            }
+    }
+
+    private var leftStripWidth: CGFloat {
+        _ = sizeClass
+        return DYEdgeBackWidth.clamped(DYEdgeBackWidth.currentScreen == .inner ? innerLeft : outerLeft)
+    }
+
+    /// 按下的位置在哪一侧的感应带里（窗口坐标）
+    @MainActor static func edge(of start: CGPoint) -> String? {
+        let bounds = DYEdgeBackWidth.keyWindowBounds
+        guard bounds.width > 0 else { return nil }
+        let screen = DYEdgeBackWidth.currentScreen
+        let left = CGFloat(DYEdgeBackWidth.width(screen, .left)) + slack
+        let right = CGFloat(DYEdgeBackWidth.width(screen, .right)) + slack
+        // 窄窗格（分屏 / 浮窗）每侧最多占 1/4
+        let cap = bounds.width / 4
+        if start.x <= bounds.minX + min(left, cap) { return "left" }
+        if start.x >= bounds.maxX - min(right, cap) { return "right" }
+        return nil
+    }
+
+    /// 从左缘往右、或从右缘往左，滑过触发距离（或一甩），且横向为主
+    @MainActor static func closes(_ v: DragGesture.Value) -> Bool {
+        guard let side = edge(of: v.startLocation) else { return false }
+        let dir: CGFloat = side == "left" ? 1 : -1
+        return DYEdgeBackStrip.shouldGoBack(
+            translation: CGSize(width: v.translation.width * dir, height: v.translation.height),
+            predicted: CGSize(width: v.predictedEndTranslation.width * dir, height: v.predictedEndTranslation.height))
+    }
 }
 
 // MARK: - 侧滑宽度（左右、内外屏分开）
@@ -94,6 +177,12 @@ enum DYEdgeBackWidth {
             .filter { $0.activationState == .foregroundActive }
             .flatMap(\.windows).first(where: \.isKeyWindow)
         return EdgeBackScreen.of(window)
+    }
+    /// 当前 key window 的范围（SwiftUI `.global` 坐标就是它的坐标）
+    @MainActor static var keyWindowBounds: CGRect {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
+            .flatMap(\.windows).first(where: \.isKeyWindow)?.bounds ?? .zero
     }
 }
 

@@ -532,6 +532,7 @@ struct DYInlineCommentOverlay: ViewModifier {
                         .accessibilityAddTraits(.isModal)
                     }
                 }
+                .dyEdgeSwipeClose(enabled: placement != nil && aweme != nil, onClose)
                 .animation(reduceMotion ? nil : .snappy, value: placement != nil)
             }
     }
@@ -626,6 +627,8 @@ private struct DYEdgeBottomPanel<Panel: View>: View {
         // Respect the keyboard, while the glass reaches the physical edges.
         .ignoresSafeArea(.container)
         .dyDisableVerticalToolbar()
+        // 左缘右滑 / 右缘左滑关闭（评论、分享、更多）
+        .dyEdgeSwipeClose { dismiss() }
     }
 }
 
@@ -849,6 +852,9 @@ struct DYCommentPlayerLayout<Video: View>: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            // 右侧评论栏：左缘右滑 / 右缘左滑关闭（半折常驻的不关）
+            .dyEdgeSwipeClose(enabled: showsComments && layout.showsPane && layout.sideBySide && !layout.resident,
+                              guardsLeftEdge: true) { showComments = false }
             .background(Color.ddBackground.ignoresSafeArea())
             .overlayPreferenceValue(DYActiveVideoActionsKey.self) { actions in
                 if #available(iOS 27.1, *), usesClassicLayout {

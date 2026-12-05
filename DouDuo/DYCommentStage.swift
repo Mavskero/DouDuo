@@ -116,6 +116,10 @@ struct DYCommentStage<Feed: View, Author: View>: View {
             }
         }
         .frame(width: w, height: h, alignment: .topLeading)
+        // 右侧评论栏：左缘右滑 / 右缘左滑关闭（半折常驻、作者页不关）
+        .dyEdgeSwipeClose(enabled: showComments && aweme != nil && layout.showsPane && layout.sideBySide
+                              && !layout.resident && !showsAuthorPane && !showSearch,
+                          guardsLeftEdge: true) { showComments = false }
         .overlayPreferenceValue(DYTouchpadActionsKey.self, alignment: .topLeading) { actions in
             if padActive, aweme != nil, let actions {
                 actions.view
