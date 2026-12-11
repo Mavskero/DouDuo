@@ -30,6 +30,7 @@ struct DYSettingsScreen: View {
     @AppStorage(DYEdgeBackWidth.key(.outer, .left)) private var outerLeftWidth = DYEdgeBackWidth.defaultWidth(.outer, .left)
     @AppStorage(DYEdgeBackWidth.key(.inner, .left)) private var innerLeftWidth = DYEdgeBackWidth.defaultWidth(.inner, .left)
     @AppStorage(DYEdgeBackWidth.triggerKey) private var edgeBackTrigger = DYEdgeBackWidth.defaultTrigger
+    @AppStorage(InnerRotationLimit.key) private var innerRotation = InnerRotationLimit.defaultValue.rawValue
     @State private var cacheBytes: Int64?
     @State private var feedback = FCFeedbackStore.shared
 
@@ -172,6 +173,19 @@ struct DYSettingsScreen: View {
                     .accessibilityIdentifier("settings.edgeBack.reset")
                 } header: { Text("侧滑返回") } footer: {
                     Text("从屏幕左边缘向右滑返回上一层。内屏指 iPhone Duo 展开后的大屏（iPad 也用这一组）；内屏左侧默认宽 40%，留出保护壳边框。拖动滑杆时屏幕边缘会显示一层半透明区域，就是当前的感应宽度。触发距离是手指向右滑多远松手才返回。")
+                }
+
+                Section {
+                    DDSettingRow(icon: "rotate.right", tint: .teal, title: "内屏自动旋转") {
+                        Picker("内屏自动旋转", selection: $innerRotation) {
+                            ForEach(InnerRotationLimit.allCases) { Text($0.title).tag($0.rawValue) }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("settings.innerRotation")
+                    }
+                    .onChange(of: innerRotation) { _, _ in InnerScreenRotation.refreshAll() }
+                } header: { Text("屏幕方向") } footer: {
+                    Text(InnerRotationLimit.footer)
                 }
 
                 DYSessionKeeperSection(accent: accent)

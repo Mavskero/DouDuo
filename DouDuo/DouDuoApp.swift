@@ -157,6 +157,8 @@ struct DouDuoApp: App {
         DispatchQueue.main.async { DYDebugSeed.applyIfPresent() }
         // 任何滑动都不会在松手时变成一次点击（侧滑没落在左缘感应带里时也一样）
         DispatchQueue.main.async { SwipeTapGuard.installOnAllWindows() }
+        // 内屏旋转限制（设置 → 内屏自动旋转，默认仅横屏）
+        DispatchQueue.main.async { InnerScreenRotation.install() }
         // 信息里的图片/封面都走网页：默认的 URLCache 又小又是内存为主，进聊天每次都要重新下载。
         // 放大到 512MB 磁盘（跨启动复用），能省掉大部分重复请求。
         URLCache.shared = URLCache(memoryCapacity: 64 << 20,
