@@ -570,6 +570,14 @@ struct DYLiveEnterStreams: Equatable {
         return (outer["room_status"] as? NSNumber)?.intValue == 2
     }
 
+    /// 回包里的房间状态：2 在播，4 已下播；回包不对返回 nil
+    static func roomStatus(_ data: Data) -> Int? {
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (o["status_code"] as? Int) == 0,
+              let room = ((o["data"] as? [String: Any])?["data"] as? [[String: Any]])?.first else { return nil }
+        return (room["status"] as? NSNumber)?.intValue
+    }
+
     static func parse(_ data: Data) -> DYLiveEnterStreams? {
         guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (o["status_code"] as? Int) == 0,
@@ -580,7 +588,7 @@ struct DYLiveEnterStreams: Equatable {
         let id = (room["id_str"] as? String) ?? (room["id"] as? NSNumber)?.stringValue ?? ""
         guard !id.isEmpty else { return nil }
         let flvAll = su["flv_pull_url"] as? [String: String] ?? [:]
-        let hls = su["hls_pull_url_map"] as? [String: String] ?? [:]
+        var hls = su["hls_pull_url_map"] as? [String: String] ?? [:]
         func object(_ v: Any?) -> [String: Any]? {
             if let d = v as? [String: Any] { return d }
             guard let s = v as? String else { return nil }
@@ -598,9 +606,21 @@ struct DYLiveEnterStreams: Equatable {
                 if (codec == "h264" || codec == "avc") && bitrate > 0 { avc.insert(url) }
             }
         }
+        var flv = flvAll.filter { avc.contains($0.value) }
+        // 原画档只出现在 SDK 数据里（flv_pull_url / hls_pull_url_map 最高到蓝光）；已有可播的 H.264 FLV 时才补上
+        if !flv.isEmpty, let origin = (object(object(pull?["stream_data"])?["data"])?["origin"] as? [String: Any])?["main"] as? [String: Any],
+           let url = origin["flv"] as? String, !url.isEmpty, (origin["enableEncryption"] as? Bool) != true,
+           let params = object(origin["sdk_params"]) {
+            let codec = String(describing: params["VCodec"] ?? "").lowercased()
+            let bitrate = (params["vbitrate"] as? NSNumber)?.doubleValue ?? Double(params["vbitrate"] as? String ?? "") ?? 0
+            if (codec == "h264" || codec == "avc") && bitrate > 0 {
+                flv["ORIGION"] = url
+                if let hlsURL = origin["hls"] as? String, !hlsURL.isEmpty { hls["ORIGION"] = hlsURL }
+            }
+        }
         let stats = room["stats"] as? [String: Any]
         let viewers = (stats?["user_count_str"] as? String) ?? (room["user_count_str"] as? String)
-        return DYLiveEnterStreams(id: id, flv: flvAll.filter { avc.contains($0.value) }, hls: hls,
+        return DYLiveEnterStreams(id: id, flv: flv, hls: hls,
                                   def: su["default_resolution"] as? String,
                                   likeCount: (room["like_count"] as? NSNumber)?.intValue,
                                   viewers: viewers?.isEmpty == false ? viewers : nil,
@@ -637,6 +657,13 @@ enum DYFollowLiveLogicTests {
         let unavailable = DYFollowLiveStats(http: 200, code: 0, hasList: true, list: 1, kept: 0, dropped: 1, parsed: true)
         check(DYFollowLiveClassify.kind(status: 200, itemCount: 0, stats: unavailable) == .filtered, "选中的房间没有线路")
 
+        let endedBody = Data(#"{"status_code":0,"data":{"room_status":2,"data":[{"id_str":"7714649909135149862","status":4,"title":"t"}]}}"#.utf8)
+        check(DYLiveEnterStreams.parse(endedBody) == nil, "已下播的房间没有线路")
+        check(DYLiveEnterStreams.roomStatus(endedBody) == 4, "已下播的房间状态应为 4")
+        let onAirBody = Data(#"{"status_code":0,"data":{"data":[{"id_str":"1","status":2,"stream_url":{"flv_pull_url":{},"hls_pull_url_map":{"HD1":"https://x/a.m3u8"}}}]}}"#.utf8)
+        check(DYLiveEnterStreams.roomStatus(onAirBody) == 2, "在播的房间状态应为 2")
+        check(DYLiveEnterStreams.parse(onAirBody) != nil, "在播的房间能取到线路")
+        check(DYLiveEnterStreams.roomStatus(Data()) == nil, "空回包没有状态")
         func requestCount(_ script: String) -> Int { script.components(separatedBy: "await req").count - 1 }
         check(!DYFollowLiveScripts.list.contains("room/web/enter"), "展示列表不应请求房间详情")
         check(DYFollowLiveScripts.list.contains("webcast/web/feed/follow/"), "列表仍只走关注直播接口")
@@ -893,6 +920,10 @@ enum DYFollowLiveLogicTests {
         check(DYLiveEnterStreams.parse(enter(encrypted: true))?.flv.isEmpty == true, "加密流不要")
         check(DYLiveEnterStreams.parse(enter(sameURL: false))?.flv.isEmpty == true, "URL 必须完全一致")
         check(DYLiveEnterStreams.parse(enter(bitrate: 0))?.flv.isEmpty == true, "码率为 0 不算视频")
+        let withOrigin = DYLiveEnterStreams.parse(enter(group: "origin"))
+        check(withOrigin?.flv["ORIGION"] == "https://example.invalid/s_hd.flv?sign=fixture", "原画档补进 FLV")
+        check(DYLiveEnterStreams.parse(enter(codec: "h265", group: "origin"))?.flv["ORIGION"] == nil, "H.265 的原画不补")
+        check(DYLiveEnterStreams.parse(enter())?.flv["ORIGION"] == nil, "没有原画档就不补")
         check(DYLiveEnterStreams.parse(enter(status: 4)) == nil, "已下播返回 nil")
         check(DYLiveEnterStreams.parse(enter(code: 10037)) == nil, "业务码非 0 返回 nil")
         check(DYLiveEnterStreams.parse(Data()) == nil, "空包（风控）返回 nil")

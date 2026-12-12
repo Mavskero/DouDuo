@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 /// 推荐流新增内容的开关（设置 → 推荐与内容），默认都开。
@@ -29,16 +30,17 @@ struct DYFeedLivePage: View {
     let isCurrent: Bool
     let insets: EdgeInsets
     let onEnter: (DYLiveRoom) -> Void
-    /// 刷到时发现已下播：交给推荐流跳到下一条（见 DYFeedFreshness）
-    var onDead: (() -> Void)? = nil
-    /// 已确认下播：盖一层「直播已结束」，不再拉流
-    @State private var ended = false
+    /// 划到时主播已经下播：由列表提示「直播间已关闭」、切到下一条并删掉这张卡
+    var onEnded: () -> Void = {}
     @StateObject private var holder = DYFeedLivePlayerHolder()
     private var player: VLCPlayerController { holder.player }
     @State private var playingSource: DYLiveStream?
     @State private var started = false
+    @State private var suspendedForInactivity = false
     @State private var sourceIndex = 0
     @State private var failed = false
+    /// 主播已经下播：不再连，交给列表删卡
+    @State private var ended = false
     /// 变成当前条的时刻：记「视频划到直播 → 直播出画」等了多久（DDFEEDLIVE firstframe）
     @State private var shownAt: CFTimeInterval = 0
     /// 从预热拿来的那一路（有值时用它，不用自己的 player）
@@ -53,10 +55,17 @@ struct DYFeedLivePage: View {
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dyRootRailTab) private var rootRailTab
+    @Environment(\.horizontalSizeClass) private var hSize
+    @Environment(\.verticalSizeClass) private var vSize
     @AppStorage(DYVideoFit.preferenceKey) private var fillWidth = true
     @State private var liveLikes: Int?
     @State private var liveViewers: String?
     @State private var liveTotal: String?
+
+    /// 沉浸：更多菜单里的沉浸模式（DYImmersiveState）或经典底栏的沉浸（duoCleanScreen）
+    @Environment(\.duoCleanScreen) private var cleanScreen
+    private var menuImmersive: Bool { DYImmersiveState.shared.on }
+    private var immersed: Bool { menuImmersive || cleanScreen }
 
     private var room: DYLiveRoom { live.room }
     private var fg: Color { theme.media.onMedia.color(for: scheme) }
@@ -82,7 +91,7 @@ struct DYFeedLivePage: View {
                 }
                 .id(warm?.roomID ?? "cold")
             }
-            if isCurrent, room.isAudioOnly { DYLiveAudioOnlyCover(room: room) }
+            if isCurrent, room.isAudioOnly, !ended { DYLiveAudioOnlyCover(room: room) }
             if ended {
                 VStack(spacing: 8) {
                     Image(systemName: "video.slash").font(.title)
@@ -97,14 +106,18 @@ struct DYFeedLivePage: View {
             // 同抖音 App：「点击进入直播间」放在下方居中、紧挨左下信息上面，不挡画面中间
             VStack(spacing: 14) {
                 Spacer()
-                enterButton
-                    .frame(maxWidth: .infinity)
+                if !ended {
+                    enterButton
+                        .frame(maxWidth: .infinity)
+                }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("直播中")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(fg)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(theme.status.danger.color(for: scheme)))
+                    if !ended {
+                        Text("直播中")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(fg)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(theme.status.danger.color(for: scheme)))
+                    }
                     // 同普通视频左下角：@博主名 + 标题（两行），字号 / 颜色跟视频页一致
                     Text("@" + live.owner).font(.headline.weight(.bold)).foregroundStyle(fg).lineLimit(1)
                     Text(live.title.isEmpty ? "\(live.owner) 正在直播" : live.title)
@@ -116,24 +129,49 @@ struct DYFeedLivePage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 14)
                 .padding(.trailing, 80)
+                // 沉浸时左下信息淡出；「点击进入直播间」保留，直播没有暂停态，靠它提示可以进
+                .opacity(immersed ? 0 : 1)
+                .allowsHitTesting(!immersed)
+                .accessibilityHidden(immersed)
             }
             .padding(.bottom, max(insets.bottom, 12) + 28)
+            // 侧栏模式由根视图的侧栏放退出键（railEntry），这里只管没有侧栏的界面：
+            // 按视频页按钮列的同一套定位放，退出键落在视频页「更多」的位置
+            if menuImmersive, rootRailTab == nil {
+                HStack(alignment: .bottom, spacing: 12) {
+                    Spacer(minLength: 0)
+                    immersiveColumn
+                        .offset(x: DYDuoMetrics.actionRailHorizontalOffset(
+                            isRegular: hSize == .regular,
+                            trailingInset: max(insets.trailing, DYDuoMetrics.windowRightInset),
+                            columnWidth: 54, outerPadding: 12,
+                            opticalLeadingInset: theme.media.expandedRailOpticalInset))
+                        .modifier(DYRailReservedNudge())
+                        .offset(x: hSize == .compact ? -9 : 0)
+                        .padding(.bottom, vSize == .compact ? 8 : 56)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, max(insets.bottom, 18) + 36)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .contentShape(Rectangle())
-        .onTapGesture { enter() }
+        .onTapGesture { if !ended { enter() } }
         .ignoresSafeArea()
         .onAppear { if isCurrent { start() } }
         .onChange(of: isCurrent) { _, cur in cur ? start() : stop() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            guard started else { return }
-            DYLiveModel.log("DDFEEDLIVE background-drop room=\(live.roomID.suffix(6))")
-            stop()
-            holder.detach()
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            suspendForInactivity()
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            guard isCurrent, !started else { return }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            suspendForInactivity()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            guard suspendedForInactivity else { return }
+            suspendedForInactivity = false
+            guard isCurrent, !started, !ended else { return }
             stallRetries = 0
             start()
         }
@@ -190,7 +228,38 @@ struct DYFeedLivePage: View {
 
     private var railEntry: [DYFeedRailEntry] {
         guard isCurrent, let rootRailTab else { return [] }
+        // 沉浸时侧栏只留退出沉浸，位置与视频页一致
+        if menuImmersive {
+            return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(immersiveColumn))]
+        }
         return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(railActions))]
+    }
+
+    /// 沉浸时的按钮列：照视频页按钮列的结构（同样的按钮个数和间距）占位但不显示，
+    /// 下面放退出沉浸，这样它和视频页的退出键（在「更多」位）上下对齐
+    private var immersiveColumn: some View {
+        var slots = [
+            DYRailSlot(id: "douyin.feed.live.immersive.like", icon: "heart", text: "0", tint: fg, action: {}),
+            DYRailSlot(id: "douyin.feed.live.immersive.comments", icon: "ellipsis.bubble", text: "0", tint: fg, action: {}),
+            DYRailSlot(id: "douyin.feed.live.immersive.collect", icon: "star", text: "0", tint: fg, action: {}),
+        ]
+        if rootRailTab == nil {
+            slots.append(DYRailSlot(id: "douyin.feed.live.immersive.search", icon: "magnifyingglass", tint: fg, action: {}))
+        }
+        slots.append(DYRailSlot.fit(fill: fillWidth, tint: fg, id: "douyin.feed.live.immersive.fit") {})
+        return VStack(spacing: theme.media.actionGroupSpacing) {
+            DYRailCapsule(slots: slots)
+                .hidden()
+                .accessibilityHidden(true)
+            exitImmersiveButton
+        }
+        .themeShadow(.mediaLabel)
+    }
+
+    private var exitImmersiveButton: some View {
+        DYImmersiveExitButton(tint: fg, hidesWhilePlaying: false) {
+            withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on = false }
+        }
     }
 
     private var railActions: some View {
@@ -221,19 +290,14 @@ struct DYFeedLivePage: View {
         .accessibilityIdentifier("douyin.feed.live.enter")
     }
 
-    /// 确认这间还在不在播。下播了：停流、盖「直播已结束」，第一次刷到时自动跳到下一条
+    /// 确认这间还在不在播。下播了：停流，交给列表提示并删卡（markEnded）
     private func probe() async {
         let verdict = await DYFeedFreshness.shared.check(item)
         guard isCurrent else { return }
         if let c = DYLiveEnterClient.cachedStats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total }
         guard case .dead = verdict else { return }
-        DYLiveModel.log("DDFEEDLIVE ended room=\(live.roomID.suffix(6)) age=\(Int(min(DYFeedFreshness.shared.age(item.id), 1e6)))s")
-        ended = true
-        stop()
-        guard DYFeedFreshness.shared.claimAutoSkip(item.id) else { return }
-        try? await Task.sleep(for: .milliseconds(600))
-        guard isCurrent else { return }
-        onDead?()
+        DYLiveModel.log("DDFEEDLIVE probe-dead room=\(live.roomID.suffix(6)) age=\(Int(min(DYFeedFreshness.shared.age(item.id), 1e6)))s")
+        markEnded()
     }
 
     private func enter() {
@@ -255,8 +319,27 @@ struct DYFeedLivePage: View {
         DYFeedLiveWarm.shared.handOff(.init(roomID: live.roomID, source: source, controller: c, view: view))
     }
 
+    /// 主播已下播：停掉正在连的那一路，不再重连
+    private func markEnded() {
+        guard !ended else { return }
+        ended = true
+        DYLiveModel.log("DDFEEDLIVE ended room=\(live.roomID.suffix(6))")
+        stop()
+        holder.detach()
+        if isCurrent { Task { @MainActor in onEnded() } }
+    }
+
     private func start() {
-        if ended || DYFeedFreshness.shared.isDead(item.id) { ended = true; return }
+        guard !suspendedForInactivity else { return }
+        if ended { return }
+        if DYLiveEnterClient.isEnded(webRid: live.webRid) || DYFeedFreshness.shared.isDead(item.id) {
+            if let w = DYFeedLiveWarm.shared.take(live.roomID) { DYFeedLiveWarm.dispose(w) }
+            ended = true
+            DYLiveModel.log("DDFEEDLIVE ended room=\(live.roomID.suffix(6)) skip=1")
+            // 不在视图刷新途中改列表
+            Task { @MainActor in onEnded() }
+            return
+        }
         if warm == nil, let h = DYFeedLiveWarm.shared.take(live.roomID) {
             warm = h
             playingSource = live.room.liveStreams.first
@@ -298,6 +381,8 @@ struct DYFeedLivePage: View {
         DYFeedLiveWarm.cancelPendingStop(player)
         if DYFeedLiveWarm.plain {
             player.outputMuted = muted
+            // 离开 / 退出时静音过（silenceNow 把音量拉到 0），重新开播要拉回来
+            if !muted { unmuteSoon(player) }
         } else {
             let token = muted ? nil : DDAudioFloor.token(item.id)
             player.outputMuted = token == nil
@@ -332,6 +417,7 @@ struct DYFeedLivePage: View {
             }
             guard !Task.isCancelled, let c, started, isCurrent, warm == nil, c === player,
                   c.videoSize.width <= 0, stallRetries < 2 else { return }
+            if DYLiveEnterClient.isEnded(webRid: live.webRid) { markEnded(); return }
             stallRetries += 1
             DYLiveModel.log("DDFEEDLIVE stall-rebuild room=\(live.roomID.suffix(6)) state=\(c.mediaPlayer.state.rawValue) try=\(stallRetries)")
             stop()
@@ -361,7 +447,28 @@ struct DYFeedLivePage: View {
         }
     }
 
-    private func stop() {
+    private func suspendForInactivity() {
+        guard !DDPlayback.bgPlay, started else { return }
+        suspendedForInactivity = true
+        stop(immediately: true)
+        holder.detach()
+        DYLiveModel.log("DDFEEDLIVE inactive-stop room=\(live.roomID.suffix(6))")
+        // 当前卡才拥有声音；不可让离场中的卡关闭其他页面的音频会话。
+        guard isCurrent, !DDPlayback.shared.coverHold else { return }
+        DDAudioKeepAlive.release()
+        DDAudioSessionGate.invalidate()
+        DDAudioSessionGuard.allowDeactivate {
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                DYLiveModel.log("DDFEEDLIVE inactive-audio-release ok")
+            } catch {
+                let code = (error as NSError).code
+                DYLiveModel.log("DDFEEDLIVE inactive-audio-release error=\(code)")
+            }
+        }
+    }
+
+    private func stop(immediately: Bool = false) {
         if shownAt > 0 { DYLiveModel.log("DDFEEDLIVE leave-before-frame room=\(live.roomID.suffix(6)) after=\(Int((CACurrentMediaTime() - shownAt) * 1000))ms"); shownAt = 0 }
         guard started else { return }
         let t0 = CACurrentMediaTime()
@@ -369,9 +476,35 @@ struct DYFeedLivePage: View {
         started = false
         restoreTask?.cancel(); restoreTask = nil
         stallTask?.cancel(); stallTask = nil
-        // 先静音、0.6 秒后再停播：别跟下一条视频开播撞在同一刻（见 DYFeedLiveWarm.stopDelay）
-        if let w = warm { warm = nil; DYFeedLiveWarm.disposeLater(w); return }
-        DYFeedLiveWarm.stopLater(player)
+        if let w = warm {
+            warm = nil
+            if immediately {
+                DYFeedLiveWarm.silenceNow(w.controller)
+                DYFeedLiveWarm.dispose(w)
+            } else {
+                DYFeedLiveWarm.disposeLater(w)
+            }
+        } else {
+            DYFeedLiveWarm.stopLater(player, immediately: immediately)
+        }
+    }
+
+    /// 静音过的这一路重新出声：音频输出建好前设音量无效，前 3 秒盯着拉回来（离开 / 退到后台立刻停手）
+    private func unmuteSoon(_ c: VLCPlayerController) {
+        restoreTask?.cancel()
+        c.outputMuted = false
+        restoreTask = Task { @MainActor [weak c] in
+            for _ in 0..<30 {
+                guard !Task.isCancelled, let c, !muted, started, isCurrent,
+                      UIApplication.shared.applicationState == .active,
+                      c === (warm?.controller ?? player) else { return }
+                if let a = c.mediaPlayer.audio {
+                    if a.isMuted { a.isMuted = false }
+                    if a.volume == 0 { a.volume = 100 }
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
 
     /// 离开时把音量拉到了 0：重新开播后音频输出建好前设音量无效，前 3 秒盯着拉回 100。

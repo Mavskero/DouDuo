@@ -5,12 +5,12 @@ import WebKit
 /// 登录态守护。
 ///
 /// 真机日志实证（19:04:37–39）：App 启动后，后台停着的私信网页（/chat）在打开 2 秒内由网页自己的脚本
-/// 发了 `www.douyin.com/passport/web/logout/`；DouDuo 原生代码没有调用任何登出（无 DDACCOUNT sign-out）。
+/// 发了 `www.douyin.com/passport/web/logout/`；抖多原生代码没有调用任何登出（无 DDACCOUNT sign-out）。
 /// 随后评论 code 8、信息页账号核对发现身份 cookie 变了。网页为什么要登出（服务端先吊销 / 页面自身逻辑）暂未查明。
 ///
 /// 两件事：
 /// 1. 后台网页（签名页、私信页、直播评论区、转发页）一律拦下 `passport/web/logout` 请求——
-///    DouDuo 的「退出登录」本来就只清本机 cookie、从不调抖音登出接口（见 DYAccountStore），
+///    抖多的「退出登录」本来就只清本机 cookie、从不调抖音登出接口（见 DYAccountStore），
 ///    后台页面无人操作却去登出，只会作废这份凭据，存着的账号也切不回来。
 /// 2. 本机 sessionid 从「有」变「没有」且不是 App 自己退出/切换时，弹「抖音登录已失效」，可直接去重新登录。
 enum DYLogoutBlock {
@@ -61,7 +61,27 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
         guard !started else { return }
         started = true
         WKWebsiteDataStore.default().httpCookieStore.add(self)
-        Task { last = .some(await DYLoginState.sessionValue()) }
+        Task {
+            let initial = await DYLoginState.sessionValue()
+            last = .some(initial)
+            // 冷启动时 sessionid 已经不在（进程被杀前 WebKit 没把它留住）：基线直接是 nil，
+            // 后面的 isLoss 永远不成立，Keychain 快照也就没人去用。记录里还有当前账号时在这里自愈一次。
+            if Self.shouldRestoreAtLaunch(session: initial, hasCurrentAccount: DYAccountStore.shared.currentID != nil) {
+                DYLiveModel.log("DDSESSION launch without sessionid → try keychain restore")
+                if await DYAccountStore.shared.restoreCurrentIfPossible() {
+                    last = .some(await DYLoginState.sessionValue())
+                    DYNativeCookies.invalidate()
+                    DYAccountStore.sessionDidChange()
+                    DouyinBridge.primary?.reload()
+                    DYLiveModel.log("DDSESSION restored at launch, no prompt")
+                }
+            }
+        }
+    }
+
+    /// 启动时：没有登录 cookie，但本机记着当前账号（没主动退出过）→ 该用快照恢复
+    nonisolated static func shouldRestoreAtLaunch(session: String?, hasCurrentAccount: Bool) -> Bool {
+        session == nil && hasCurrentAccount
     }
 
     nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
@@ -79,8 +99,18 @@ final class DYSessionWatch: NSObject, WKHTTPCookieStoreObserver {
                 DYLiveModel.log("DDSESSION lost sessionid → restored by keeper")
                 return
             }
-            DYLiveModel.log("DDSESSION lost sessionid (not by app) → prompt relogin")
-            NotificationCenter.default.post(name: .dySessionLost, object: nil)
+            DYLiveModel.log("DDSESSION lost sessionid (not by app) → try keychain restore")
+            // 本机还存着这个账号的登录快照时先用它自愈一次；抖音自己把凭据作废了就恢复不了，
+            // 只有这种情况才弹「重新登录」。冷却在 DYAccountStore 里，不会反复拉扯。
+            Task { @MainActor in
+                let restored = await DYAccountStore.shared.restoreCurrentIfPossible()
+                if restored {
+                    DYLiveModel.log("DDSESSION restored from keychain, no prompt")
+                    self.last = .some(await DYLoginState.sessionValue())
+                } else {
+                    NotificationCenter.default.post(name: .dySessionLost, object: nil)
+                }
+            }
         } else if (before == nil) != (now == nil) {
             DYLiveModel.log("DDSESSION sessionid \(now == nil ? "gone" : "present") suppressed=\(suppressed > 0 || loginScreenOpen)")
         }
@@ -371,9 +401,9 @@ struct DYSessionKeeperSection: View {
 
     var body: some View {
         Section {
-            DDSettingRow(icon: "lock.shield.fill", tint: .indigo, title: "登录保活",
+            DDSettingRow(icon: "lock.shield.fill", tint: DDSettingTint.gray, title: "登录保活",
                          subtitle: "自动续期登录凭证，凭据被清时从本机备份恢复") {
-                Toggle("登录保活", isOn: $enabled).labelsHidden().tint(accent)
+                Toggle("登录保活", isOn: $enabled).labelsHidden().tint(Color(uiColor: .systemGreen))
                     .accessibilityIdentifier("settings.keeper")
             }
             if enabled {

@@ -44,8 +44,18 @@ enum DYNativeConversationSync {
         }
         lastFull = Date()
         guard cache.accountScope == account else { return .init() }
-        let list = all.filter { !$0.hiddenInMainList }
-        DYLiveModel.log("DDNATIVECHAT filter total=\(all.count) shown=\(list.count) pending=\(all.filter { $0.type == 1 && $0.mode != 0 && $0.onlySystem }.count) folded=\(all.filter { $0.settingExt["a:s_is_folded"] == "1" }.count) strangerMode=\(all.filter { $0.mode != 0 }.count)")
+        // 用户删除过的会话由本地墓碑挡住，不被同步拉回列表；删除后有新消息的会话清掉墓碑回到列表（与官方一致）
+        var tombstones = cache.deletedConversations
+        var revived: [String] = []
+        for c in all {
+            let id = "conversation:" + c.id
+            guard let t = tombstones[id], let last = c.last.map({ Double($0.createdMS) / 1000 }), last > t else { continue }
+            tombstones.removeValue(forKey: id)
+            revived.append(id)
+        }
+        if !revived.isEmpty { cache.reviveDeleted(revived) }
+        let list = all.filter { !$0.hiddenInMainList && tombstones["conversation:" + $0.id] == nil }
+        DYLiveModel.log("DDNATIVECHAT filter total=\(all.count) shown=\(list.count) pending=\(all.filter { $0.type == 1 && $0.mode != 0 && $0.onlySystem }.count) folded=\(all.filter { $0.settingExt["a:s_is_folded"] == "1" }.count) strangerMode=\(all.filter { $0.mode != 0 }.count) tombstones=\(tombstones.count) revived=\(revived.count)")
         let people = list.flatMap { c -> [(uid: UInt64, sec: String)] in
             c.type == 1 ? [(c.peerUID, c.peerSec)] : []
         }
@@ -67,6 +77,7 @@ enum DYNativeConversationSync {
                 index: prev?.index ?? "", stranger: false, kind: c.type,
                 sec: c.type == 1 ? (c.peerSec.isEmpty ? (u?.sec ?? prev?.sec) : c.peerSec) : nil)
             row.observedAt = prev?.observedAt ?? Date().timeIntervalSince1970
+            if cache.isReadLocally(id, lastMessageID: c.last.map(\.id)) { row.badge = "" }
             row.streak = prev?.streak
             row.isPinned = c.pinned
             row.lastMessageTime = lastSec
@@ -106,14 +117,31 @@ enum DYNativeConversationSync {
     /// 与网页列表相同的口径：今天 HH:mm、昨天、本周星期几、更早 M/d、跨年 yyyy/M/d
     static func timeLabel(_ seconds: Double) -> String {
         let d = Date(timeIntervalSince1970: seconds), cal = Calendar.current, now = Date()
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        if cal.isDateInToday(d) { f.dateFormat = "HH:mm"; return f.string(from: d) }
+        if cal.isDateInToday(d) { return DYTimeLabel.hhmm.string(from: d) }
         if cal.isDateInYesterday(d) { return "昨天" }
         if let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: now)).day, days < 7 {
-            f.dateFormat = "EEEE"; return f.string(from: d)
+            return DYTimeLabel.weekday.string(from: d)
         }
-        f.dateFormat = cal.component(.year, from: d) == cal.component(.year, from: now) ? "M/d" : "yyyy/M/d"
-        return f.string(from: d)
+        return cal.component(.year, from: d) == cal.component(.year, from: now)
+            ? DYTimeLabel.monthDay.string(from: d) : DYTimeLabel.yearMonthDay.string(from: d)
+    }
+}
+
+/// 列表与聊天页共用的时间文案格式化器。
+/// `DateFormatter()` 初始化要建语言/日历表，约 0.3ms；会话列表一轮同步要算 26~30 行、聊天页每条时间分隔各算一次，
+/// 每行现建一个等于白付几十次初始化。这里固定几个实例复用（只在主线程使用）。
+enum DYTimeLabel {
+    static let hhmm = make("HH:mm")
+    static let yesterday = make("昨天 HH:mm")
+    static let sameYear = make("M月d日 HH:mm")
+    static let otherYear = make("yyyy年M月d日 HH:mm")
+    static let weekday = make("EEEE")
+    static let monthDay = make("M/d")
+    static let yearMonthDay = make("yyyy/M/d")
+    private static func make(_ format: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = format
+        return f
     }
 }

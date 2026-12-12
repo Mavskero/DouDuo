@@ -2,8 +2,16 @@ import AVFoundation
 import Combine
 import SwiftUI
 
+// BEGIN DYGalleryAudioGate
+enum DYGalleryAudioGate {
+    static func canPlay(wantsPlay: Bool, userPaused: Bool, suspended: Bool, uncovered: Bool) -> Bool {
+        wantsPlay && !userPaused && !suspended && uncovered
+    }
+}
+// END DYGalleryAudioGate
+
 /// 图文（图集）作品的背景音乐。
-/// 这里用 AVQueuePlayer + AVPlayerLooper 循环播放作品的音乐地址，跟随「当前页 / 静音」开关。
+/// 这里用 AVQueuePlayer + AVPlayerLooper 循环播放作品的音乐地址，跟随「当前页 / 静音 / 遮罩层级」开关。
 @MainActor
 final class DYGalleryAudio: ObservableObject {
     private var player: AVQueuePlayer?
@@ -11,6 +19,8 @@ final class DYGalleryAudio: ObservableObject {
     private var currentURL: URL?
     private var wantsPlay = false
     private var mutedNow = false
+    private var suspended = false
+    private var uncovered = true
     private var itemObs: NSKeyValueObservation?
     private var statusObs: NSKeyValueObservation?
     private var rateObs: NSKeyValueObservation?
@@ -22,9 +32,11 @@ final class DYGalleryAudio: ObservableObject {
     /// 全局静音偏好（设置/菜单里的「静音」）
     static var globalMuted: Bool { UserDefaults.standard.bool(forKey: "douyin_muted_v1") }
 
-    /// 只在页面成为当前页时 true；切走/进后台立刻停
-    func sync(url: URL?, active: Bool, muted: Bool) {
+    /// 只在页面成为当前页且未被遮罩挡住时播放；切走/进后台立刻停
+    func sync(url: URL?, active: Bool, muted: Bool, uncovered: Bool = true, clearSuspended: Bool = false) {
         mutedNow = muted
+        self.uncovered = uncovered
+        if clearSuspended { suspended = false }
         if currentURL != url {
             teardown()
             currentURL = url
@@ -33,6 +45,17 @@ final class DYGalleryAudio: ObservableObject {
         wantsPlay = active && url != nil
         guard let url else { return }
         if player == nil { build(url) }
+        apply()
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        self.suspended = suspended
+        apply()
+    }
+
+    func resume(uncovered: Bool) {
+        suspended = false
+        self.uncovered = uncovered
         apply()
     }
 
@@ -80,8 +103,7 @@ final class DYGalleryAudio: ObservableObject {
     private func apply() {
         guard let p = player else { return }
         p.isMuted = mutedNow
-        if wantsPlay, !userPaused {
-            if DDPlayback.shared.coverHold { return }
+        if DYGalleryAudioGate.canPlay(wantsPlay: wantsPlay, userPaused: userPaused, suspended: suspended, uncovered: uncovered) {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
             if p.rate == 0 {
@@ -99,6 +121,7 @@ final class DYGalleryAudio: ObservableObject {
         statusObs = nil
         rateObs = nil
         playRequestedAt = nil
+        wantsPlay = false
         player?.pause()
         looper?.disableLooping()
         looper = nil
@@ -110,6 +133,8 @@ final class DYGalleryAudio: ObservableObject {
 /// 图集画面（多图左右翻）+ 背景音乐
 struct DYImageGallery: View {
     let images: [String]
+    /// 实况照片的短视频地址，下标与 images 对齐；空串或越界表示这张是普通照片
+    var liveVideos: [String] = []
     let musicURL: URL?
     let isActive: Bool
     let muted: Bool
@@ -117,8 +142,20 @@ struct DYImageGallery: View {
     /// 双击点赞
     var onDoubleTap: (() -> Void)? = nil
 
+    @Environment(\.ddCoverLevel) private var coverLevel
     @StateObject private var audio = DYGalleryAudio()
+    @State private var playbackID = UUID()
     @State private var prefetchTask: Task<Void, Never>?
+    @State private var page = 0
+
+    private func liveURL(at index: Int) -> URL? {
+        guard liveVideos.indices.contains(index), !liveVideos[index].isEmpty else { return nil }
+        return URL(string: liveVideos[index])
+    }
+
+    private func syncAudio(url: URL?, active: Bool, muted: Bool) {
+        audio.sync(url: url, active: active, muted: muted, uncovered: DDPlayback.shared.isUncovered(level: coverLevel))
+    }
 
     /// 横划前就把图片下好并解码好：当前页预取全部，相邻页先取前两张。
     private func prefetch() {
@@ -141,13 +178,20 @@ struct DYImageGallery: View {
     }
 
     var body: some View {
-        TabView {
-            ForEach(images, id: \.self) { s in
-                CachedAsyncImage(url: URL(string: s)) { img in
-                    img.resizable().scaledToFit()
-                } placeholder: {
-                    ProgressView()
+        TabView(selection: $page) {
+            ForEach(Array(images.enumerated()), id: \.offset) { index, s in
+                ZStack {
+                    CachedAsyncImage(url: URL(string: s)) { img in
+                        img.resizable().scaledToFit()
+                    } placeholder: {
+                        ProgressView()
+                    }
+                    // 实况照片：当前这一页循环播放配套短视频（静音，背景音乐照常），出画面后淡入盖住静态图
+                    if let live = liveURL(at: index), isActive, page == index {
+                        DYLiveClipView(url: live)
+                    }
                 }
+                .tag(index)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: hidesIndex ? .never : .always))
@@ -169,26 +213,114 @@ struct DYImageGallery: View {
         })
         .accessibilityIdentifier("douyin.gallery")
         .onAppear {
-            DYLiveModel.log("DDGALLERY 打开 n=\(images.count) music=\(musicURL?.host ?? "-") active=\(isActive) muted=\(muted)")
-            audio.sync(url: musicURL, active: isActive, muted: muted)
+            let uncovered = DDPlayback.shared.isUncovered(level: coverLevel)
+            DYLiveModel.log("DDGALLERY 打开 n=\(images.count) music=\(musicURL?.host ?? "-") active=\(isActive) muted=\(muted) cover=\(coverLevel) uncovered=\(uncovered)")
+            DDPlayback.shared.register(
+                playbackID,
+                stop: { audio.setSuspended(true) },
+                start: { audio.resume(uncovered: DDPlayback.shared.isUncovered(level: coverLevel)) },
+                coverLevel: coverLevel
+            )
+            syncAudio(url: musicURL, active: isActive, muted: muted)
             prefetch()
         }
         .onDisappear {
             prefetchTask?.cancel()
+            DDPlayback.shared.unregister(playbackID)
             audio.teardown()
         }
         .onChange(of: isActive) { _, active in
-            audio.sync(url: musicURL, active: active, muted: muted)
+            syncAudio(url: musicURL, active: active, muted: muted)
             if active { prefetch() }
         }
         .onChange(of: muted) { _, m in
-            audio.sync(url: musicURL, active: isActive, muted: m)
+            syncAudio(url: musicURL, active: isActive, muted: m)
+        }
+        .onChange(of: musicURL) { _, url in
+            syncAudio(url: url, active: isActive, muted: muted)
+        }
+        .onChange(of: images) { _, list in
+            if !list.isEmpty { prefetch() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            audio.sync(url: musicURL, active: false, muted: muted)
+            audio.setSuspended(true)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            audio.sync(url: musicURL, active: isActive, muted: muted)
+            let uncovered = DDPlayback.shared.isUncovered(level: coverLevel)
+            audio.sync(url: musicURL, active: isActive, muted: muted, uncovered: uncovered, clearSuspended: uncovered)
         }
     }
+}
+
+
+/// 实况照片的短视频：静音循环，首帧就绪后淡入；失败时保持静态图，不影响翻页和音乐。
+struct DYLiveClipView: View {
+    let url: URL
+    @StateObject private var model = DYLiveClipModel()
+
+    var body: some View {
+        DYLiveClipLayer(player: model.player, onReady: { model.ready = true })
+            .opacity(model.ready ? 1 : 0)
+            .animation(.easeIn(duration: 0.2), value: model.ready)
+            .allowsHitTesting(false)
+            .onAppear { model.start(url) }
+            .onDisappear { model.stop() }
+            .accessibilityIdentifier("douyin.gallery.live")
+    }
+}
+
+@MainActor
+final class DYLiveClipModel: ObservableObject {
+    let player = AVQueuePlayer()
+    @Published var ready = false
+    private var looper: AVPlayerLooper?
+
+    func start(_ url: URL) {
+        player.isMuted = true
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        let item = AVPlayerItem(asset: DYMedia.asset(url))
+        looper = AVPlayerLooper(player: player, templateItem: item)
+        player.play()
+    }
+
+    func stop() {
+        player.pause()
+        looper?.disableLooping()
+        looper = nil
+        player.removeAllItems()
+        ready = false
+    }
+}
+
+private struct DYLiveClipLayer: UIViewRepresentable {
+    let player: AVPlayer
+    let onReady: () -> Void
+
+    func makeUIView(context: Context) -> DYLiveClipUIView {
+        let v = DYLiveClipUIView()
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = .resizeAspect
+        v.onReady = onReady
+        return v
+    }
+
+    func updateUIView(_ uiView: DYLiveClipUIView, context: Context) {}
+}
+
+private final class DYLiveClipUIView: UIView {
+    override static var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    var onReady: (() -> Void)?
+    private var readyObs: NSKeyValueObservation?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        readyObs = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { self?.onReady?() }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }

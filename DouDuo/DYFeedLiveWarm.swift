@@ -106,6 +106,7 @@ final class DYFeedLiveWarm {
     /// 松手停住时页面直接接过去；没划过去（弹回）就断开，只花了这零点几秒的流量。
     func intent(to id: String) {
         guard Self.plain, let a = armed, a.id == id, let live = a.live, warm?.roomID != live.roomID,
+              !DYLiveEnterClient.isEnded(webRid: live.webRid),
               DYFeedExtras.liveEnabled, !DYStream.saving,
               VLCPlayerCensus.releaseBacklog < 2, !DYThreadGuard.pressured else { return }
         release(reason: "switch")
@@ -212,9 +213,12 @@ final class DYFeedLiveWarm {
     }
 
     /// 页面自己连的那一路：先静音，0.6 秒后再停播；停完再留 10 秒才放（同 dispose 的说明，防主线程析构卡死）
-    static func stopLater(_ c: VLCPlayerController) {
+    static func stopLater(_ c: VLCPlayerController, immediately: Bool = false) {
         c.onError = nil
-        if plain {
+        if plain || immediately {
+            // 静音只是请求，退出还必须立即发出停播。
+            cancelPendingStop(c)
+            silenceNow(c)
             c.stop()
             DDAudioSessionGate.noteVLCStopping()
             lingering.append(c)

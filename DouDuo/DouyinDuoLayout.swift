@@ -1,4 +1,4 @@
-// DouDuo 三姿态：外屏 / 半折叠 / 内屏平放。
+// 抖多三姿态：外屏 / 半折叠 / 内屏平放。
 // iOS 27.1 用 ArrangementView.overlay（书本：视频 leading、评论 trailing；桌面：视频在上、评论在下）。
 // 更低版本回退容器宽度 wide>=700，不读方向、不读 UIScreen。
 import SwiftUI
@@ -492,6 +492,24 @@ struct DYInlineCommentPlacement {
     }
 }
 
+extension DYInlineCommentPlacement {
+    /// 普通竖屏手机：评论是压在下方的底部面板，横屏视频不挪就会被面板盖住一截。
+    /// 返回面板上沿以上、状态栏以下的区域里视频该落的位置（宽度同视口，高度已按可用空间收缩），
+    /// 交给播放层按评论上移同一套位移处理。
+    @MainActor static func sheetVideoFrame(_ geo: GeometryProxy, aweme: DYAweme?, sheetShown: Bool) -> CGRect? {
+        guard sheetShown, let aweme, applies(to: aweme, enabled: true), !DYDuoMetrics.foldIsActive(geo),
+              geo.size.width < DYDuoMetrics.legacyWideMin, geo.size.height > geo.size.width else { return nil }
+        let bounds = geo.frame(in: .global)
+        let bottom = bounds.maxY + DYDuoMetrics.bottomSafeAreaExtension(in: geo)
+        let top = max(bounds.minY, DYDuoMetrics.windowSafeTop)
+        let region = bottom * 0.38 - top
+        guard region > 40 else { return nil }
+        let fitted = DYVideoFit.contentSize(container: bounds.size, videoAspect: aweme.videoAspect, fillWidth: false)
+        let height = min(fitted.height, region)
+        return CGRect(x: bounds.minX, y: top + (region - height) / 2, width: bounds.width, height: height)
+    }
+}
+
 extension EnvironmentValues {
     @Entry var dyCommentVideoFrame: CGRect? = nil
     @Entry var dyInlineCommentVisible = false
@@ -505,13 +523,15 @@ struct DYInlineCommentOverlay: ViewModifier {
     let bridge: DouyinBridge
     let aweme: DYAweme?
     var focus: DYCommentFocus? = nil
+    /// 评论走底部面板时，视频该落的位置（见 sheetVideoFrame）
+    var sheetVideoFrame: CGRect? = nil
     let onClose: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
-            .environment(\.dyCommentVideoFrame, placement?.videoFrame)
+            .environment(\.dyCommentVideoFrame, placement?.videoFrame ?? sheetVideoFrame)
             .environment(\.dyInlineCommentVisible, placement != nil)
             .allowsHitTesting(placement == nil)
             .accessibilityHidden(placement != nil)
@@ -873,7 +893,11 @@ struct DYCommentPlayerLayout<Video: View>: View {
             .animation(!searchPresented && layout.sideBySide ? .snappy : nil, value: showComments)
             .animation(searchPresented ? nil : .snappy, value: layout.resident)
             .modifier(DYInlineCommentOverlay(placement: placement, bridge: bridge, aweme: commentItem,
-                                             focus: focus, onClose: { showComments = false }))
+                                             focus: focus,
+                                             sheetVideoFrame: DYInlineCommentPlacement.sheetVideoFrame(
+                                                geo, aweme: commentItem,
+                                                sheetShown: showsComments && placement == nil && !layout.sideBySide && !layout.resident),
+                                             onClose: { showComments = false }))
             .dyBottomSheet(isPresented: Binding(
                 get: { showsComments && placement == nil && !layout.sideBySide && !layout.resident },
                 set: { if placement == nil && !layout.sideBySide && !layout.resident { showComments = $0 } }
@@ -942,9 +966,14 @@ struct DYClosedPortraitAlignment: ViewModifier {
     let viewport: CGSize
     let videoAspect: Double
     let fills: Bool
+    /// Fit 画面是否偏上摆放。评论把视频移到上方时由评论的位移接管，这里不再叠加。
+    var raisesFit: Bool = true
     func body(content: Content) -> some View {
+        let fitted = DYVideoFit.contentSize(container: viewport, videoAspect: videoAspect, fillWidth: fills)
         content.offset(x: DYDuoMetrics.closedPortraitVideoOffset(viewport: viewport, videoAspect: videoAspect,
-                       fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed))
+                                                                 fills: fills, isDuo: DYDuoMetrics.isDuoHardware, isClosed: hingeClosed),
+                       y: raisesFit ? DYVideoFit.fitVerticalBias(viewport: viewport, fitted: fitted,
+                                                                 isDuo: DYDuoMetrics.isDuoHardware) : 0)
     }
 }
 

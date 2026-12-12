@@ -81,6 +81,7 @@ final class DDPlayback {
     func register(_ id: UUID, stop: @escaping () -> Void, start: @escaping () -> Void,
                   retainsAudioSession: (() -> Bool)? = nil, playsInsideCover: Bool = false, coverLevel: Int = 0) {
         lock.lock(); defer { lock.unlock() }
+        sessionEpoch += 1   // 新播放器登记：作废排队中的关会话
         stoppers[id] = stop; starters[id] = start
         coverLevels[id] = coverLevel
         if let retainsAudioSession { sessionRetainers[id] = retainsAudioSession }
@@ -148,11 +149,38 @@ final class DDPlayback {
         if !keepSession {
             if Thread.isMainThread { MainActor.assumeIsolated { DDAudioKeepAlive.release() } }
             else { DispatchQueue.main.sync { MainActor.assumeIsolated { DDAudioKeepAlive.release() } } }
+            if reason == .cover {
+                // 打开信息页等覆盖层时人还在前台：关音频会话可能卡住主线程几百毫秒（转场掉帧），挪到后台队列做
+                deactivateSessionOffMain()
+            } else {
+                DDAudioSessionGuard.allowDeactivate {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
+        }
+    }
+
+    private static let sessionQueue = DispatchQueue(label: "douduo.session-deactivate", qos: .utility)
+    private var sessionEpoch = 0
+
+    /// 后台队列关会话。排队期间如果又有播放器起播（epoch 变了）就不关，避免掐掉刚起的声音。
+    private func deactivateSessionOffMain() {
+        lock.lock(); sessionEpoch += 1; let epoch = sessionEpoch; lock.unlock()
+        Self.sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); let current = self.sessionEpoch; self.lock.unlock()
+            guard current == epoch else { return }
             DDAudioSessionGuard.allowDeactivate {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
     }
+
+    /// 有播放器要起播：作废还在排队的关会话请求
+    private func cancelPendingSessionDeactivate() {
+        lock.lock(); sessionEpoch += 1; lock.unlock()
+    }
+
     func resumeAll() {
         guard DYLivePlaybackGate.apply(appIsActive: appIsActive, command: .resume) else { return }
         appIsActive = true
@@ -177,6 +205,7 @@ final class DDPlayback {
         let s = starters.filter { id, _ in let l = coverLevels[id] ?? 0; return l > 0 && coverDepth <= l }.map(\.value)
         lock.unlock()
         guard !s.isEmpty else { return }
+        cancelPendingSessionDeactivate()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
         try? AVAudioSession.sharedInstance().setActive(true)
         s.forEach { $0() }
@@ -187,6 +216,7 @@ final class DDPlayback {
         ddWrite("DDBG resumeAll count=\(s.count)")
         #endif
         if !s.isEmpty {
+            cancelPendingSessionDeactivate()
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: DYLaunchMute.sessionOptions)
             try? AVAudioSession.sharedInstance().setActive(true)
         }
@@ -252,6 +282,9 @@ extension PlayerPage {
 final class PageLife {
     var alive = false
     var generation = 0
+    /// 播完要做的事：每次渲染都更新。播放结束回调在建播放器时就挂好了，
+    /// 直接读结构体里的 onEnded 会一直是挂回调那一刻的值，中途开关自动连播不生效。
+    var onEnded: (() -> Void)?
 }
 
 /// 极简模式：长按圆形模块入口时，让当前视频页把左下角的作者和标题临时显示出来（松手消失）。
@@ -394,6 +427,8 @@ struct PlayerPage: View {
         restrictsPlaybackToPane ? [] : .all
     }
     @Environment(\.dyOfflineVideoPlayback) private var offlineVideoContext
+    /// 画中画小窗连播（推荐流才有）：小窗开着、自动连播开、播完时由 DYPiPChain 在同一个播放器里换片放下一条
+    @Environment(\.dyPiPChain) private var pipChainHooks
     @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.duoContentInsets) private var chromeInsets
     @Environment(\.ddCoverLevel) private var coverLevel
@@ -491,6 +526,9 @@ struct PlayerPage: View {
     @State private var lastPreviewAt: Double = 0
     /// 每次跳转 +1：旧跳转的踢 / 卡死检查 / 日志看到不是自己就收手
     @State private var seekGen = 0
+    /// 跳转发出后还没落地的目标位置：这期间 currentTime() 仍是跳之前的旧位置（还在往前走），
+    /// 不能拿它去改下载的播放位置和进度条，否则落点被覆盖回去，下载不给落点数据，两边互等卡死
+    @State private var seekInFlight: Double?
     @State private var holdAnchor: Double = 0
     @State private var rateBoost = false
     /// 设置里选的速度（全局、持久化）：所有视频都按它播
@@ -613,6 +651,7 @@ struct PlayerPage: View {
 
     var body: some View {
         let offlinePosition = isActive && firstFrame && playingLocalFile ? offlineContext?.position : nil
+        let _ = (pageLife.onEnded = onEnded)
         ZStack {
             // 视频画面区出画前与留边一律纯黑，不随亮色外观变白
             Color.black
@@ -642,7 +681,8 @@ struct PlayerPage: View {
                             }
                             .scaleEffect(showsVideoAboveComments ? 1 : videoScale)
                             .modifier(DYClosedPortraitAlignment(viewport: geometry.size,
-                                                               videoAspect: videoAspect, fills: fillsVideoPlane))
+                                                               videoAspect: videoAspect, fills: fillsVideoPlane,
+                                                               raisesFit: !showsVideoAboveComments))
                         if !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
                             Image(systemName: "play.fill").font(.system(size: 52 * ui)).foregroundStyle(.white.opacity(0.75))
                         }
@@ -675,13 +715,16 @@ struct PlayerPage: View {
                     .allowsHitTesting(false)
                         // 仅系统铰链 closed 时左贴边；展开、半折、分屏均保持原来的居中。
                         .modifier(DYClosedPortraitAlignment(viewport: outer.size,
-                                                           videoAspect: videoAspect, fills: fillsVideoPlane))
+                                                           videoAspect: videoAspect, fills: fillsVideoPlane,
+                                                           raisesFit: !showsVideoAboveComments))
                     .scaleEffect(lift.scale)
                     .offset(x: lift.offset.width, y: lift.offset.height)
                     .animation(commentReduceMotion ? nil : .snappy, value: showsVideoAboveComments)
                 }
             }
-            if !cleanScreen && isActive && !touchpadEngaged && (!danmaku.isEmpty || dmStress) {
+            // 弹幕只跟随弹幕开关（danmaku 数组在开关关闭时本来就是空），不跟清屏 / 沉浸走：
+            // 沉浸只藏菜单和按钮，弹幕照常显示；弹幕层不吃点击（allowsHitTesting(false)），放开不会挡手势和按钮。
+            if isActive && !touchpadEngaged && (!danmaku.isEmpty || dmStress) {
                 DYDanmakuLayer(items: danmaku, clock: dmClock, topInset: topInset)
             }
             // 手势层铺满整页（含视频上下黑边）：横滑快进 / 单击 / 双击 / 长按，竖滑漏给分页
@@ -707,7 +750,8 @@ struct PlayerPage: View {
                     .accessibilityIdentifier("douyin.video.pipState").allowsHitTesting(false)
             }
             #endif
-            if seeking && !cleanScreen {
+            // 沉浸模式下横滑快进也要有预览和目标时间，否则不知道拖到哪了
+            if seeking {
                 seekHUD
             }
             if !usesClassicVideoLayout && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
@@ -725,9 +769,11 @@ struct PlayerPage: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            if isActive && !cleanScreen && !progressOnRail {
+            // 沉浸模式平时不画进度条；横滑快进期间临时显示一条只读进度，松手即收
+            if isActive && (!cleanScreen && !progressOnRail || cleanScreen && seeking) {
                 DDClockReader(clock: clock) { cur in
                 progressBar(cur)
+                    .allowsHitTesting(!cleanScreen)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("视频进度")
                     .accessibilityValue("\(Int(cur.isFinite ? cur : 0)) / \(Int(duration.isFinite ? duration : 0)) 秒")
@@ -830,6 +876,8 @@ struct PlayerPage: View {
             pauseForBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // 小窗里连播过：回到 App 时交回，列表跳到小窗里最后那条从那个进度接着播；借出去的播放器这页不再用
+            if DYPiPChain.shared.owns(player) { handBackPiPChain(reason: "foreground"); return }
             // 被信息页/我的/设置等盖住时不许自己起播：以前每个播放器都直接监听回前台并恢复，
             // 绕过了 DDPlayback 的遮罩计数 → 停在信息页切出去再回来，外面的视频照样出声。
             // 遮罩期间交给 DDPlayback.releaseCover() 在真正回到首页时统一恢复。
@@ -936,6 +984,8 @@ struct PlayerPage: View {
             if let v = vlc {
                 if active {
                     v.mediaPlayer.audio?.isMuted = outMuted
+                    // 自动连播滑走时停在片尾：滑回来先回到开头
+                    if v.duration > 1, v.current >= v.duration - 0.3 { v.seekTo(0) }
                     v.resume()
                     isPlaying = true
                     watchVLC(v)
@@ -954,13 +1004,35 @@ struct PlayerPage: View {
                 startFast(hd: p)
                 return
             }
+            // 播完被自动连播带走的那条停在片尾：滑回来从头播，不卡在最后一帧
+            if active, let d = p.currentItem?.duration.seconds, d.isFinite, d > 1,
+               p.currentTime().seconds >= d - 0.3 {
+                DYLiveModel.log("DDREPLAY \(id.suffix(6)) at=\(String(format: "%.2f", p.currentTime().seconds))/\(String(format: "%.2f", d))")
+                isPlaying = true
+                p.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                    DispatchQueue.main.async {
+                        guard canControlPlayback, isPlaying, player === p else { return }
+                        if seamAudio.isEngaged {
+                            seamAudio.loopToZero(rate: playRate, muted: outMuted)
+                        } else {
+                            p.isMuted = seamAudio.mode == .noAudio || outMuted
+                            p.rate = playRate
+                        }
+                    }
+                }
+                seamAudio.setActive(true, isPlaying: true, rate: playRate, muted: outMuted)
+                return
+            }
             if active {
                 DYSwipeProbe.active(id)
                 // 先开播：已缓冲够就跳过 AVPlayer 的「评估缓冲速率」等待，直接按目标速率走（抖音同款「零首帧」的关键）
                 DDAudioSessionGate.ensureActive()
                 isPlaying = true
+                // 自动连播滑走时这条停在片尾：滑回来播放头还在尾巴上，直接起播没有数据可播，画面卡住。先回到开头
+                let rewinding = isParkedAtEnd(p)
+                if rewinding { seekTo(0) }
                 // 有 1 秒就直接播（原 1.5 秒）：不够时系统会先「攒够再播」，1–1.5 秒那几条白等 1 秒多
-                if DYPlaybackTelemetry.bufferedAhead(p) >= 1.0, p.currentItem?.status == .readyToPlay,
+                if !rewinding, DYPlaybackTelemetry.bufferedAhead(p) >= 1.0, p.currentItem?.status == .readyToPlay,
                    seamAudio.mode == .fallbackAVPlayer || seamAudio.mode == .noAudio {
                     p.isMuted = seamAudio.mode == .noAudio || outMuted
                     p.playImmediately(atRate: playRate)
@@ -1002,6 +1074,8 @@ struct PlayerPage: View {
                                  pictureInPictureEnabled: DYAutoPiP.shortVideoWantsAutomaticPiP(
                                      preference: autoPiP, cleanScreen: cleanScreen, isActive: isActive),
                                  onPictureInPictureClose: {
+                                     // 读实时状态（这里的 player 是渲染时绑定的那个值）
+                                     if closePiPChainIfOwned() { return }
                                      userPaused = true
                                      pauseInlineForBackground()
                                  },
@@ -1063,6 +1137,11 @@ struct PlayerPage: View {
 
     private func beginSeekGesture() {
         guard duration > 0 else { return }
+        // 能看见、能拖，就把这一条切成当前条；否则 seek 被 canControlPlayback 拦掉，
+        // 只剩预览小图在动，松手后画面不动（真机日志：DDSEEKNET ... 未起播 tcs=0）。
+        if !canControlPlayback {
+            NotificationCenter.default.post(name: .dyRequestActivateVideo, object: id)
+        }
         if let v = vlc { current = v.current }
         else if let aSec = seamAudio.currentMediaTime { current = aSec }
         else if let p = player { current = p.currentTime().seconds } else { return }
@@ -1258,6 +1337,12 @@ struct PlayerPage: View {
         if let h = headEndSeconds, h > 0 {
             item.forwardPlaybackEndTime = CMTime(seconds: h, preferredTimescale: 600)
         }
+        // 默认 0 = 让系统尽量往后缓存：播放器会一路要到几十秒之后，被 ddstream 的前瞻
+        // 拦下、park 2 秒再开跳读窗口，表现就是播着播着卡两秒（日志 DDSTREAMPARK）。
+        // 明确给一个小于前瞻的缓冲目标，请求就不会跑到允许范围之外。
+        if DYStream.enabled {
+            item.preferredForwardBufferDuration = DYNetPath.shared.cellular ? 15 : 25
+        }
         return item
     }
 
@@ -1350,7 +1435,7 @@ struct PlayerPage: View {
             guard let p, player === p, canControlPlayback, isPlaying else { return }
             noteSavedPlayback(completed: true)
             if completeOfflinePlayback() { return }
-            if let onEnded { onEnded() }
+            if let onEnded = pageLife.onEnded, !pictureInPicture.windowOpen { onEnded() }
             else {
                 p.seek(to: .zero)
                 seamAudio.loopToZero(rate: playRate, muted: outMuted)
@@ -1840,6 +1925,7 @@ struct PlayerPage: View {
     private func rebuild() {
         cancelUpgrade()
         teardownPlayerOnly()
+        seekInFlight = nil
         #if DEBUG
         ddWrite("DDREBUILD \(id) alt=\(altURL != nil)")
         #endif
@@ -1913,6 +1999,17 @@ struct PlayerPage: View {
     }
 
     /// 快进卡死兜底：落点之后 8 秒画面一点没走（踢也踢不动 = 数据真没来 / 播放器卡住）→ 在落点重建播放器
+    /// 跳转一直不落地（完成回调不来，上面那个兜底就永远挂不上）：从发出跳转起 6 秒还没落地，在落点重建
+    private func watchSeekNeverLands(_ p: AVPlayer, target: Double, gen: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            guard gen == seekGen, seekInFlight != nil, player === p, canControlPlayback, isPlaying, !userPaused, !seeking, vlc == nil else { return }
+            DYLiveModel.log("DDSEEKSTUCK \(id.suffix(6)) to=\(String(format: "%.1f", target)) 跳转没落地 t=\(String(format: "%.1f", p.currentTime().seconds)) tcs=\(p.timeControlStatus.rawValue) buf=\(String(format: "%.1f", DYPlaybackTelemetry.bufferedAhead(p)))s")
+            seekInFlight = nil
+            current = target
+            rebuild()
+        }
+    }
+
     private func watchSeekStuck(_ p: AVPlayer, target: Double, gen: Int) {
         let from = p.currentTime().seconds
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
@@ -1945,6 +2042,7 @@ struct PlayerPage: View {
     }
 
     private func pauseForBackground() {
+        if DYPiPChain.shared.owns(player) { return }   // 小窗连播借着这个播放器，在小窗里继续放
         let behindOfflineLibrary = DDPlayback.shared.offlineLibraryPresented && offlineContext?.inLibrary != true
         if behindOfflineLibrary, DDRemoteOwner.instance == playbackID { clearRemote() }
         if !behindOfflineLibrary && !DDPlayback.shared.coverHold && pictureInPicture.keepsPlaybackOnExit {
@@ -2114,7 +2212,7 @@ struct PlayerPage: View {
                 guard let v, vlc === v, canControlPlayback, isPlaying else { return }
                 noteSavedPlayback(completed: true)
                 if completeOfflinePlayback() { return }
-                if let onEnded { onEnded() } else { v.seekTo(0); v.resume() }
+                if let onEnded = pageLife.onEnded { onEnded() } else { v.seekTo(0); v.resume() }
             }
         }
         vlc = v
@@ -2176,7 +2274,7 @@ struct PlayerPage: View {
         timeToken = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
             MainActor.assumeIsolated {
                 let pos = seamAudio.currentMediaTime ?? t.seconds
-                if !seeking && pendingOfflineSeek == nil { current = pos }
+                if !seeking && pendingOfflineSeek == nil && seekInFlight == nil { current = pos }
                 if !firstFrame, t.seconds > 0.02 { firstFrame = true }
                 recordOfflinePosition(pos)
                 if p.rate > 0, t.seconds >= playbackRecordThreshold { noteSavedPlayback(completed: false) }
@@ -2195,7 +2293,8 @@ struct PlayerPage: View {
                 }
                 // 报给下载的播放位置用 currentTime()，不用回调参数 t：跳转还没落地时 t 仍是跳之前的旧位置（还在往前走），
                 // 会把 seekTo 刚设好的落点覆盖回去 → 下载以为还在开头、不给落点的数据，播放器等数据，两边互等卡死
-                if playbackIsActive {
+                // 跳转还没落地：currentTime() 也还是旧位置，同样不报，让下载按落点给数据
+                if playbackIsActive, seekInFlight == nil {
                     DDNowPlaying.note(id, pos, owner: playbackID)
                     let now = p.currentTime().seconds
                     if now.isFinite {
@@ -2238,11 +2337,21 @@ struct PlayerPage: View {
                                                              object: p.currentItem, queue: .main) { _ in
             MainActor.assumeIsolated {
                 guard canControlPlayback, isPlaying, player === p else { return }
-                DYLiveModel.log("DDEND id=\(id.suffix(4)) autoNext=\(onEnded != nil) active=\(playbackIsActive)")
+                DYLiveModel.log("DDEND id=\(id.suffix(4)) autoNext=\(pageLife.onEnded != nil) active=\(playbackIsActive) pip=\(pictureInPicture.windowOpen)")
                 if offlineContext?.localOnly != true, continueFromRemote(p) { return }
                 noteSavedPlayback(completed: true)
                 if completeOfflinePlayback() { return }
-                if let onEnded {
+                // 跟正常刷视频同一个「自动连播」设置：
+                // 小窗开着 → 列表不动，同一个播放器换片放下一条（跳过直播间 / 图文），小窗画面跟着走；
+                // 小窗没开 → 照常切下一条；自动连播关 → 本条循环（下面 else）
+                if pageLife.onEnded != nil, let hooks = pipChainHooks,
+                   DYAutoPiP.chainsInPiP(autoNext: true, pictureInPictureWindowOpen: pictureInPicture.windowOpen) {
+                    // 借出去之后这个播放器放的是别的视频：先摘掉本页的进度 / 播完监听，免得把别人的进度记到本条
+                    if let t = timeToken { p.removeTimeObserver(t); timeToken = nil }
+                    if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
+                    stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
+                    DYPiPChain.shared.takeOver(player: p, finishedID: id, rate: playRate, next: hooks.next, settle: hooks.settle)
+                } else if let onEnded = pageLife.onEnded, !pictureInPicture.windowOpen {
                     onEnded()
                 } else {
                     // 抖音同款：单条循环
@@ -2331,7 +2440,7 @@ struct PlayerPage: View {
         }
         if DDRemoteOwner.instance != playbackID { bindRemote(); return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: title.isEmpty ? "DouDuo" : title,
+            MPMediaItemPropertyTitle: title.isEmpty ? "抖多" : title,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: t,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playRate) : 0,
@@ -2363,9 +2472,16 @@ struct PlayerPage: View {
         if userPaused && offlineContext?.inLibrary == true { savePosition(pos) }
     }
 
+    /// 播放头停在片尾（播完被自动连播翻走的那条）
+    private func isParkedAtEnd(_ p: AVPlayer) -> Bool {
+        guard let d = p.currentItem?.duration.seconds, d.isFinite, d > 1 else { return false }
+        return p.currentTime().seconds >= d - 0.3
+    }
+
     private func seekTo(_ pos: Double) {
-        guard canControlPlayback else { return }
-        DYLiveModel.log("DDSEEK id=\(id.suffix(4)) to=\(String(format: "%.1f", pos))/\(String(format: "%.1f", duration)) playing=\(isPlaying) seam=\(seamAudio.isEngaged) autoNext=\(onEnded != nil)")
+        // 不再用 canControlPlayback 拦：用户已经拖了进度条，至少要把画面跳到落点。
+        // 出声/播放仍由 isPlaying + 音频地板决定，不会让非当前页偷偷响。
+        DYLiveModel.log("DDSEEK id=\(id.suffix(4)) to=\(String(format: "%.1f", pos))/\(String(format: "%.1f", duration)) playing=\(isPlaying) ctl=\(canControlPlayback) seam=\(seamAudio.isEngaged) autoNext=\(onEnded != nil)")
         dmClock.seek(pos, playing: isPlaying, rate: Double(playRate))
         if let v = vlc {
             v.seekTo(pos); current = pos
@@ -2382,10 +2498,12 @@ struct PlayerPage: View {
         if playbackIsActive { DYStreamStore.shared.noteSeek(id); DYStreamStore.shared.setPlayhead(id, pos) }
         seekGen &+= 1
         let gen = seekGen
+        if let p = player { seekInFlight = pos; watchSeekNeverLands(p, target: pos, gen: gen) }
         let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
         player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak player] done in
-            guard done else { return }
             DispatchQueue.main.async {
+                if gen == seekGen { seekInFlight = nil }
+                guard done else { return }
                 guard let player, self.player === player else { return }
                 let landed = player.currentTime().seconds
                 if pendingOfflineSeek == pos {
@@ -2417,7 +2535,34 @@ struct PlayerPage: View {
         }
     }
 
+    /// 小窗连播交回：这页的播放器里放的已是别的视频，不能再当本条用——交回列表后丢掉它，
+    /// 列表跳到小窗最后那条，那页按记住的进度起播（同一条的话本页按进度重建）。
+    /// 小窗被用户关掉时：借出去的播放器停下并交回。返回是否处理了
+    private func closePiPChainIfOwned() -> Bool {
+        guard DYPiPChain.shared.owns(player) else { return false }
+        player?.pause()
+        handBackPiPChain(reason: "pip-closed")
+        return true
+    }
+
+    private func handBackPiPChain(reason: String) {
+        guard let p = player, DYPiPChain.shared.owns(p) else { return }
+        let back = DYPiPChain.shared.hand(back: reason)
+        seamAudio.reset()
+        if back?.0 == id {
+            // 小窗最后放的就是本条（下一条都不可播、回到了本条）：本页按进度重建
+            current = back?.1 ?? 0
+            handoffPosition = back?.1
+            p.pause(); p.replaceCurrentItem(with: nil); player = nil
+            if playbackIsActive { setup() }
+        } else {
+            p.pause(); p.replaceCurrentItem(with: nil); player = nil
+            isPlaying = false
+        }
+    }
+
     private func teardown() {
+        if DYPiPChain.shared.owns(player) { DYPiPChain.shared.hand(back: "teardown") }
         primeObs?.invalidate(); primeObs = nil
         stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
         pictureInPicture.invalidate()

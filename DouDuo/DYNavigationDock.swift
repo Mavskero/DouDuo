@@ -148,6 +148,8 @@ final class DYImmersiveState {
 
 struct DYImmersiveExitButton: View {
     let tint: Color
+    /// 视频页播放时淡出；推荐流里的直播卡没有暂停态，要一直显示，否则退不出沉浸
+    var hidesWhilePlaying = true
     let action: () -> Void
     @Environment(\.appTheme) private var theme
     var body: some View {
@@ -158,7 +160,7 @@ struct DYImmersiveExitButton: View {
                 .frame(width: DYRailCapsule.width, height: DYRailCapsule.width)
                 .contentShape(Circle())
                 .ddMediaGlassCircle()
-                .modifier(DYHiddenWhilePlaying(enabled: true))
+                .modifier(DYHiddenWhilePlaying(enabled: hidesWhilePlaying))
                 .frame(width: DYRailCapsule.columnWidth)
         }
         .buttonStyle(.plain)
@@ -380,26 +382,29 @@ struct DYNativeVideoActions: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Group {
-                    if let onBack { standaloneControls(onBack) }
-                    else { cleanButton }
-                }
-                .background(DYToolbarFrameReader { frame, height in
-                    withTransaction(Transaction(animation: nil)) {
-                        anchorFrame = frame
-                        windowHeight = height
+            // SDK 27 把 ToolbarContent.hidden(_:) 标成了 iOS 不可用。
+            // 直接不生成这一项，而不是留一个空内容的 ToolbarItem 占槽位（后者会让右边控件整体错位）。
+            if onBack != nil, verticalEdge != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Group {
+                        if let onBack { standaloneControls(onBack) }
+                        else { cleanButton }
                     }
-                })
+                    .background(DYToolbarFrameReader { frame, height in
+                        withTransaction(Transaction(animation: nil)) {
+                            anchorFrame = frame
+                            windowHeight = height
+                        }
+                    })
+                }
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(onBack == nil || verticalEdge == nil)
 
             // The stable controls anchor is independent of this group's size.
             // A new item identity invalidates the native cached fitting size.
-            ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
-                if verticalEdge != nil, let actions {
+            if verticalEdge != nil, let actions, !isClean {
+                ToolbarItem(id: "video-actions-\(Int(slotHeight))-\(Int(standaloneBottomClearance))", placement: .bottomBar) {
                     VStack(spacing: 4) {
                         DYAuthorAvatarControl(image: actions.avatarImage, name: actions.authorName,
                                               onAuthor: actions.onAuthor, follow: actions.follow)
@@ -417,11 +422,10 @@ struct DYNativeVideoActions: View {
                     .frame(height: slotHeight, alignment: .bottom)
                     .modifier(DYHoldBoostArea(control: actions.boost))
                 }
+                .sharedBackgroundVisibility(.hidden)
+                .axisBehavior(.verticalPreferred)
+                .visibilityPriority(.high)
             }
-            .sharedBackgroundVisibility(.hidden)
-            .axisBehavior(.verticalPreferred)
-            .visibilityPriority(.high)
-            .hidden(actions == nil || verticalEdge == nil || isClean)
         }
         // Retain the last measured slot across navigation and sheets.
     }
